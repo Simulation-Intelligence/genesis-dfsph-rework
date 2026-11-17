@@ -79,6 +79,7 @@ class SPHEntity(ParticleEntity):
                 stiffness=self._material.stiffness,
                 exponent=self._material.exponent,
                 viscosity=self._material.viscosity,
+                boundary_viscosity=self._material.boundary_viscosity,
                 surface_tension=self._material.surface_tension,
                 vorticity=self._material.vorticity,
                 angular_viscosity=self._material.angular_viscosity,

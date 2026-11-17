@@ -171,3 +171,55 @@ def test_coupling_force_wakes_hibernated_link(n_envs, show_viewer):
         scene.step()
     ball_z = ball.get_pos()[..., 2]
     assert (ball_z > 0.15).all(), f"Submerged ball must wake up and float, got z={ball_z}"
+
+
+def test_boundary_viscosity_slows_sliding_liquid(show_viewer):
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=2e-3,
+            gravity=(0.0, 0.0, -9.81),
+        ),
+        sph_options=gs.options.SPHOptions(
+            particle_size=0.02,
+            lower_bound=(-0.5, -0.5, 0.0),
+            upper_bound=(0.5, 0.5, 0.3),
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -1.5, 0.8),
+            camera_lookat=(0.0, 0.0, 0.0),
+            camera_fov=40,
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+    )
+    liquid_slip = scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(-0.2, -0.25, 0.03),
+            size=(0.3, 0.2, 0.06),
+        ),
+        material=gs.materials.SPH.Liquid(),
+    )
+    liquid_stick = scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(-0.2, 0.25, 0.03),
+            size=(0.3, 0.2, 0.06),
+        ),
+        material=gs.materials.SPH.Liquid(
+            boundary_viscosity=0.005,
+        ),
+    )
+    scene.build(n_envs=2)
+
+    liquid_slip.set_particles_vel((1.0, 0.0, 0.0))
+    liquid_stick.set_particles_vel((1.0, 0.0, 0.0))
+    for _ in range(20):
+        scene.step()
+
+    # Without boundary viscosity, the internal viscosity conserves momentum and the ground only pushes along its
+    # normal, so the layer keeps sliding. With it, the ground drags the layer toward its own (zero) velocity.
+    vx_slip = liquid_slip.get_particles_vel()[..., 0].mean(dim=-1)
+    vx_stick = liquid_stick.get_particles_vel()[..., 0].mean(dim=-1)
+    assert (vx_slip > 0.99).all(), f"Liquid must slide freely without boundary viscosity, got vx={vx_slip}"
+    assert (vx_stick < 0.9).all(), f"Boundary viscosity must slow the liquid down, got vx={vx_stick}"

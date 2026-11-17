@@ -107,6 +107,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             mass=gs.qd_float,
             rest_density=gs.qd_float,  # mass / rest_volume
             viscosity=gs.qd_float,
+            boundary_viscosity=gs.qd_float,
             surface_tension=gs.qd_float,
             vorticity=gs.qd_float,
             angular_viscosity=gs.qd_float,
@@ -271,8 +272,11 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 self._kernel_update_boundary_particles(rigid_solver.dyn_state.links)
                 self._kernel_compute_boundary_volume()
 
-            # The explicit viscosity term in [_task_compute_non_pressure_forces] is only stable below this timestep.
-            viscosity_max = max(entity.material.viscosity for entity in self.entities)
+            # The explicit viscosity terms of [_task_compute_non_pressure_forces] and
+            # [_task_compute_boundary_viscosity_acc] are only stable below this timestep.
+            viscosity_max = max(
+                max(entity.material.viscosity, entity.material.boundary_viscosity) for entity in self.entities
+            )
             stable_dt = 0.01 * self._support_radius**2 / viscosity_max if viscosity_max > 0.0 else float("inf")
             if self.substep_dt > stable_dt:
                 gs.logger.warning(
@@ -351,15 +355,19 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         effective_dist = qd.max(dist, self._particle_size)
         ret.acc -= self.materials[i_m_i].surface_tension / mass_i * mass_j * x_ij * self.cubic_kernel(effective_dist)
 
-        # Viscosity, using the 2 * (d + 2) Laplacian approximation in 3D with a regularized denominator.
+        # Viscosity, using the 2 * (d + 2) Laplacian approximation in 3D with a regularized denominator. The viscosity
+        # and the density are averaged over the pair, so that the forces of i on j and of j on i cancel out and the
+        # momentum is conserved across materials.
         v_ij = (self.particles_reordered[i, i_b].vel - self.particles_reordered[j, i_b].vel).dot(x_ij)
+        rho_i = self.particles_reordered[i, i_b].density_norm * self.materials[i_m_i].rest_density
         rho_j = self.particles_reordered[j, i_b].density_norm * self.materials[i_m_j].rest_density
+        viscosity_ij = 0.5 * (self.materials[i_m_i].viscosity + self.materials[i_m_j].viscosity)
         grad_W = self.cubic_kernel_derivative(x_ij)
         ret.acc += (
             2.0
             * (3.0 + 2.0)
-            * self.materials[i_m_i].viscosity
-            * (mass_j / rho_j)
+            * viscosity_ij
+            * (2.0 * mass_j / (rho_i + rho_j))
             * v_ij
             / (dist**2 + 0.01 * self._support_radius**2)
             * grad_W
@@ -370,7 +378,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             if i_m_i == i_m_j:
                 vorticity = self.materials[i_m_i].vorticity
                 inverse_microinertia = self.materials[i_m_i].inverse_microinertia
-                rho_i = self.particles_reordered[i, i_b].density_norm * self.materials[i_m_i].rest_density
                 omega_ij = self.particles_reordered[i, i_b].angular_vel - self.particles_reordered[j, i_b].angular_vel
                 vel_ij = self.particles_reordered[i, i_b].vel - self.particles_reordered[j, i_b].vel
 
@@ -400,6 +407,20 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                     self._task_compute_non_pressure_forces,
                     i_b,
                 )
+
+                if qd.static(self._has_boundary):
+                    i_m = self.particles_reordered[i_p, i_b].material
+                    if self.materials[i_m].boundary_viscosity > 0.0:
+                        self.sh_boundary.for_all_neighbors_of_pos(
+                            i_p,
+                            self.particles_reordered[i_p, i_b].pos,
+                            -1,
+                            self.boundary_particles_reordered.pos,
+                            self._support_radius,
+                            ret,
+                            self._task_compute_boundary_viscosity_acc,
+                            i_b,
+                        )
 
                 for i_ff in qd.static(range(len(self._ffs))):
                     ret.acc += self._ffs[i_ff].get_acc(
@@ -546,6 +567,24 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         V_b = self.boundary_particles_reordered[j, i_b].volume
         x_ib = self.particles_reordered[i, i_b].pos - self.boundary_particles_reordered[j, i_b].pos
         ret.acc -= ret.p_rho2_i * V_b * self.cubic_kernel_derivative(x_ib)
+
+    @qd.func
+    def _task_compute_boundary_viscosity_acc(self, i, j, ret: qd.template(), i_b):
+        # Akinci et al. 2012 boundary friction: the fluid-fluid viscosity term of [_task_compute_non_pressure_forces]
+        # with the boundary particle standing for a fluid particle of mass rho_0 * V_b at the velocity of the link.
+        i_m = self.particles_reordered[i, i_b].material
+        V_b = self.boundary_particles_reordered[j, i_b].volume
+        x_ib = self.particles_reordered[i, i_b].pos - self.boundary_particles_reordered[j, i_b].pos
+        v_ib = (self.particles_reordered[i, i_b].vel - self.boundary_particles_reordered[j, i_b].vel).dot(x_ib)
+        ret.acc += (
+            2.0
+            * (3.0 + 2.0)
+            * self.materials[i_m].boundary_viscosity
+            * (V_b / self.particles_reordered[i, i_b].density_norm)
+            * v_ib
+            / (x_ib.norm_sqr() + 0.01 * self._support_radius**2)
+            * self.cubic_kernel_derivative(x_ib)
+        )
 
     @qd.func
     def _task_compute_boundary_predicted_source(self, i, j, ret: qd.template(), i_b):
@@ -1038,6 +1077,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self.materials[material_idx].mass = self._particle_volume * material.rest_density
         self.materials[material_idx].rest_density = material.rest_density
         self.materials[material_idx].viscosity = material.viscosity
+        self.materials[material_idx].boundary_viscosity = material.boundary_viscosity
         self.materials[material_idx].surface_tension = material.surface_tension
         self.materials[material_idx].vorticity = material.vorticity
         self.materials[material_idx].angular_viscosity = material.angular_viscosity
