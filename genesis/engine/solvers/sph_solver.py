@@ -61,6 +61,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self._boundary_offset = options.boundary_offset
         self._n_boundary_particles = 0
         self._has_boundary = False
+        # Whether some boundary particles belong to a link that moves under the forces of the fluid.
+        self._has_movable_boundary = False
 
         # spatial hasher
         self.sh = gu.SpatialHasher(
@@ -152,6 +154,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 volume=gs.qd_float,
                 reordered_idx=gs.qd_int,
                 active=gs.qd_bool,
+                # Force of the fluid over the current substep, accumulated on the reordered copy.
+                force=gs.qd_vec3,
             )
             self.boundary_particles = struct_boundary_particle_state.field(
                 shape=(self._n_boundary_particles, self._B), needs_grad=False, layout=qd.Layout.SOA
@@ -251,6 +255,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                             boundaries_active.append(active)
             self._n_boundary_particles = sum(len(pos_local) for pos_local in boundaries_pos_local)
             self._has_boundary = self._n_boundary_particles > 0
+            self._has_movable_boundary = not all(is_fixed.all() for is_fixed in boundaries_is_fixed)
             if self._has_boundary:
                 gs.logger.info(f"SPH boundary sampled with ~<{self._n_boundary_particles}>~ particles.")
                 self.sh_boundary = gu.SpatialHasher(cell_size=self.sh.cell_size, grid_res=self.sh.grid_res)
@@ -470,7 +475,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
     # Particle-based rigid boundaries (Akinci et al. 2012, "Versatile Rigid-Fluid Coupling for Incompressible SPH"),
     # entering the DFSPH solve as in Bender et al. 2023, "Consistent SPH Rigid-Fluid Coupling" (BWJ23). Boundary
     # particles only add constant contributions to the density constraints of the fluid particles, so they never
-    # need a pressure value of their own.
+    # need a pressure value of their own. The coupling is two-way: every acceleration that a boundary particle
+    # induces on a fluid particle is returned to its link as the opposite force.
 
     @qd.kernel
     def _kernel_add_boundary_particles(
@@ -512,6 +518,37 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             if self.boundary_particles[i_bp, i_b].active:
                 i_r = self.boundary_particles[i_bp, i_b].reordered_idx
                 self.boundary_particles_reordered[i_r, i_b] = self.boundary_particles[i_bp, i_b]
+                self.boundary_particles_reordered[i_r, i_b].force = qd.Vector.zero(gs.qd_float, 3)
+
+    @qd.kernel
+    def _kernel_apply_boundary_forces(self, links_state: array_class.LinksState):
+        """
+        Apply the forces of the fluid on the boundary particles to their links.
+
+        The rigid solver consumes them in its next substep, which closes the two-way coupling.
+        """
+        for i_bp, i_b in qd.ndrange(self._n_boundary_particles, self._B):
+            if self.boundary_particles[i_bp, i_b].active and not self.boundary_particles[i_bp, i_b].is_fixed:
+                i_r = self.boundary_particles[i_bp, i_b].reordered_idx
+                self.sim.rigid_solver._func_apply_coupling_force(
+                    self.boundary_particles[i_bp, i_b].link_idx,
+                    i_b,
+                    self.boundary_particles[i_bp, i_b].pos,
+                    self.boundary_particles_reordered[i_r, i_b].force,
+                    links_state,
+                )
+
+    @qd.func
+    def _func_add_boundary_force(self, i, j, i_b, acc):
+        """
+        Add the reaction of an acceleration that a boundary particle induces on a fluid particle to its force.
+
+        The reaction is minus the mass of the fluid particle times its acceleration, so that the momentum of the
+        pair is conserved. Fixed links cannot respond to it.
+        """
+        if not self.boundary_particles_reordered[j, i_b].is_fixed:
+            i_m = self.particles_reordered[i, i_b].material
+            self.boundary_particles_reordered[j, i_b].force -= self.materials[i_m].mass * acc
 
     @qd.func
     def _task_compute_boundary_volume(self, i, j, ret: qd.template(), i_b):
@@ -566,7 +603,11 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         # BWJ23 eq. (33): a single term of the fluid particle pressure, with no pressure value at the boundary.
         V_b = self.boundary_particles_reordered[j, i_b].volume
         x_ib = self.particles_reordered[i, i_b].pos - self.boundary_particles_reordered[j, i_b].pos
-        ret.acc -= ret.p_rho2_i * V_b * self.cubic_kernel_derivative(x_ib)
+        acc = -ret.p_rho2_i * V_b * self.cubic_kernel_derivative(x_ib)
+        ret.acc += acc
+        if qd.static(self._has_movable_boundary):
+            if ret.apply_boundary_force:
+                self._func_add_boundary_force(i, j, i_b, acc)
 
     @qd.func
     def _task_compute_boundary_viscosity_acc(self, i, j, ret: qd.template(), i_b):
@@ -576,7 +617,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         V_b = self.boundary_particles_reordered[j, i_b].volume
         x_ib = self.particles_reordered[i, i_b].pos - self.boundary_particles_reordered[j, i_b].pos
         v_ib = (self.particles_reordered[i, i_b].vel - self.boundary_particles_reordered[j, i_b].vel).dot(x_ib)
-        ret.acc += (
+        acc = (
             2.0
             * (3.0 + 2.0)
             * self.materials[i_m].boundary_viscosity
@@ -585,6 +626,9 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             / (x_ib.norm_sqr() + 0.01 * self._support_radius**2)
             * self.cubic_kernel_derivative(x_ib)
         )
+        ret.acc += acc
+        if qd.static(self._has_movable_boundary):
+            self._func_add_boundary_force(i, j, i_b, acc)
 
     @qd.func
     def _task_compute_boundary_predicted_source(self, i, j, ret: qd.template(), i_b):
@@ -673,11 +717,12 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             ret.acc -= p_sum * self.materials[i_m_j].rest_volume * self.cubic_kernel_derivative(x_ij)
 
     @qd.func
-    def _func_compute_pressure_acc(self, i_p, i_b, is_divergence: qd.template()):
+    def _func_compute_pressure_acc(self, i_p, i_b, is_divergence: qd.template(), apply_boundary_force: qd.template()):
         ret = qd.Struct(
             acc=qd.Vector.zero(gs.qd_float, 3),
             p_rho2_i=self._func_pressure_density2_norm(i_p, i_b, is_divergence),
             is_divergence=is_divergence,
+            apply_boundary_force=apply_boundary_force,
         )
         self.sh.for_all_neighbors(
             i_p, self.particles_reordered.pos, self._support_radius, ret, self._task_compute_pressure_acc, i_b
@@ -746,7 +791,9 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                     if qd.static(self._df_warm_start):
                         p_rho2 = 0.0
                         if source > 0.0:
-                            p_rho2 = 0.5 * qd.min(self.particles_reordered[i_p, i_b].pressure_density2_norm_d, 0.5 * inv_dt)
+                            p_rho2 = 0.5 * qd.min(
+                                self.particles_reordered[i_p, i_b].pressure_density2_norm_d, 0.5 * inv_dt
+                            )
                     self.particles_reordered[i_p, i_b].pressure_density2_norm_d = p_rho2
                 else:
                     density_adv = self.particles_reordered[i_p, i_b].density_norm + self._substep_dt * density_change
@@ -787,7 +834,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
 
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
-                self._func_compute_pressure_acc(i_p, i_b, is_divergence)
+                self._func_compute_pressure_acc(i_p, i_b, is_divergence, apply_boundary_force=False)
 
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
@@ -843,8 +890,11 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
     def _kernel_apply_pressure_acc(self, is_divergence: qd.template()):
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
-                self._func_compute_pressure_acc(i_p, i_b, is_divergence)
-                self.particles_reordered[i_p, i_b].vel += self._substep_dt * self.particles_reordered[i_p, i_b].pressure_acc
+                # The boundary reacts to the converged pressure alone, which the iterations only estimate.
+                self._func_compute_pressure_acc(i_p, i_b, is_divergence, apply_boundary_force=True)
+                self.particles_reordered[i_p, i_b].vel += (
+                    self._substep_dt * self.particles_reordered[i_p, i_b].pressure_acc
+                )
 
     def _pressure_solve(self, is_divergence):
         """
@@ -962,6 +1012,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 self._pressure_solve(is_divergence=True)
             self._kernel_compute_non_pressure_forces(f, self._sim.cur_t)
             self._pressure_solve(is_divergence=False)
+            if self._has_movable_boundary:
+                self._kernel_apply_boundary_forces(self.sim.rigid_solver.dyn_state.links)
 
     def substep_pre_coupling_grad(self, f):
         pass

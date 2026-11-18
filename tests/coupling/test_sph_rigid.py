@@ -8,15 +8,17 @@ from genesis.utils.misc import qd_to_numpy
 
 @pytest.mark.required
 @pytest.mark.parametrize(
-    "n_envs, pressure_solver",
+    "n_envs, use_legacy_solver, pressure_solver",
     [
-        (0, "WCSPH"),
-        (0, "DFSPH"),
-        pytest.param(2, "WCSPH", marks=pytest.mark.slow),  # ~150s
-        pytest.param(2, "DFSPH", marks=pytest.mark.slow),  # ~300s
+        (0, True, "WCSPH"),
+        (0, True, "DFSPH"),
+        (0, False, "DFSPH"),
+        pytest.param(2, True, "WCSPH", marks=pytest.mark.slow),  # ~150s
+        pytest.param(2, True, "DFSPH", marks=pytest.mark.slow),  # ~300s
+        pytest.param(2, False, "DFSPH", marks=pytest.mark.slow),
     ],
 )
-def test_rigid_flotation_follows_density_ratio(n_envs, pressure_solver, show_viewer):
+def test_rigid_flotation_follows_density_ratio(n_envs, use_legacy_solver, pressure_solver, show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=1e-2,
@@ -25,7 +27,7 @@ def test_rigid_flotation_follows_density_ratio(n_envs, pressure_solver, show_vie
         ),
         sph_options=gs.options.SPHOptions(
             particle_size=0.02,
-            use_legacy_solver=True,
+            use_legacy_solver=use_legacy_solver,
             pressure_solver=pressure_solver,
             lower_bound=(-0.25, -0.25, 0.0),
             upper_bound=(0.25, 0.25, 1.0),
