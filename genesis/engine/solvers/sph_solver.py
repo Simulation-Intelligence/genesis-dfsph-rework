@@ -1,4 +1,5 @@
 import math
+import time
 
 import numpy as np
 
@@ -18,6 +19,7 @@ from genesis.utils.misc import tensor_to_array
 from genesis.utils.point_cloud import sample_mesh_point_cloud
 
 from .base_solver import GravityMixin, Solver, TimeBasedMixin
+from .sph import ExplicitViscosity, NonPressureForce, SPHSolverStats, SurfaceTension, Viscosity
 
 
 @qd.data_oriented
@@ -48,7 +50,10 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self._df_warm_start = options.warm_start
         self._df_warm_start_den_mult = options.warm_start_density_mult
         self._df_warm_start_div_mult = options.warm_start_divergence_mult
-        self._micropolar = options.micropolar
+        self._non_pressure_forces = []
+        self._record_solver_stats = options.record_solver_stats
+        self._solver_stats = SPHSolverStats()
+        self._stats_time = 0.0
         self._df_eps = 1e-5
         # A particle with fewer neighbors sits at a free surface, where the divergence estimate is unreliable.
         self._df_min_div_neighbors = 20
@@ -65,6 +70,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self._has_boundary = False
         # Whether some boundary particles belong to a link that moves under the forces of the fluid.
         self._has_movable_boundary = False
+        # Whether some non-pressure force acts between fluid and boundary particles.
+        self._has_non_pressure_boundary_pair = False
 
         # spatial hasher
         self.sh = gu.SpatialHasher(
@@ -75,6 +82,10 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self.boundary = CubeBoundary(lower=self._lower_bound, upper=self._upper_bound)
 
     def init_particle_fields(self):
+        non_pressure_fields = {}
+        for force in self._non_pressure_forces:
+            non_pressure_fields.update(force.particle_fields)
+
         # dynamic particle state
         # TODO: Some fields may not need to be in both reordered and un-reoredered.
         struct_particle_state = qd.types.struct(
@@ -84,8 +95,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             material=gs.qd_int,  # material index
             reordered_idx=gs.qd_int,  # TODO: see above.
             active=gs.qd_bool,
-            # Micro-rotation (Bender et al. 2017, "Turbulent Micropolar SPH Fluids with Foam"), allocated on demand.
-            **(dict(angular_vel=gs.qd_vec3, angular_acc=gs.qd_vec3) if self._micropolar else {}),
+            # Members that the non-pressure forces add, see `NonPressureForce.particle_fields`.
+            **non_pressure_fields,
             # --- DFSPH fields ---
             # 1 / (|sum_j V_j grad W_ij|^2 + sum_j |V_j grad W_ij|^2), i.e. alpha * rho_0^2 / rho
             alpha_factor_adj=gs.qd_float,
@@ -263,6 +274,21 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 self.sh_boundary = gu.SpatialHasher(cell_size=self.sh.cell_size, grid_res=self.sh.grid_res)
                 self.sh_boundary.build(self._B)
 
+            # Surface tension and viscosity act through material coefficients alone, so the forces applying them are
+            # added whenever a material asks for them. They come first, in a fixed order.
+            materials = [entity.material for entity in self.entities]
+            if not any(isinstance(force, Viscosity) for force in self._non_pressure_forces):
+                if any(material.viscosity > 0.0 or material.boundary_viscosity > 0.0 for material in materials):
+                    self._non_pressure_forces.insert(0, ExplicitViscosity())
+            if not any(isinstance(force, SurfaceTension) for force in self._non_pressure_forces):
+                if any(material.surface_tension > 0.0 for material in materials):
+                    self._non_pressure_forces.insert(0, SurfaceTension())
+            for force in self._non_pressure_forces:
+                force.build(self)
+            self._has_non_pressure_boundary_pair = self._has_boundary and any(
+                force.has_boundary_pair for force in self._non_pressure_forces
+            )
+
             self.init_particle_fields()
             self.init_ckpt()
 
@@ -278,19 +304,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 )
                 self._kernel_update_boundary_particles(rigid_solver.dyn_state.links)
                 self._kernel_compute_boundary_volume()
-
-            # The explicit viscosity terms of [_task_compute_non_pressure_forces] and
-            # [_task_compute_boundary_viscosity_acc] are only stable below this timestep.
-            viscosity_max = max(
-                max(entity.material.viscosity, entity.material.boundary_viscosity) for entity in self.entities
-            )
-            stable_dt = 0.01 * self._support_radius**2 / viscosity_max if viscosity_max > 0.0 else float("inf")
-            if self.substep_dt > stable_dt:
-                gs.logger.warning(
-                    f"Current timestep ({self.substep_dt:.4g}) is larger than the stable timestep "
-                    f"({stable_dt:.4g}) for SPH solver. "
-                    "Please consider reducing the timestep, liquid viscosity, or increasing the particle size."
-                )
 
         # Kernels of this solver take the solver itself, so gravity has to be a field for them.
         self._build_gravity(as_field=True)
@@ -321,6 +334,25 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self.entities.append(entity)
         return entity
 
+    def add_non_pressure_force(self, force):
+        """
+        Add a non-pressure force to the solver, which applies it to all its fluid particles.
+
+        Parameters
+        ----------
+        force : NonPressureForce
+            The force to add. A solver takes one force of each type.
+        """
+        if not isinstance(force, NonPressureForce):
+            gs.raise_exception(f"Expected a `gs.sph.NonPressureForce`, got {type(force).__name__}.")
+        if any(type(force) is type(added_force) for added_force in self._non_pressure_forces):
+            gs.raise_exception(f"The SPH solver already has a `{type(force).__name__}` force.")
+        if isinstance(force, Viscosity) and any(
+            isinstance(added_force, Viscosity) for added_force in self._non_pressure_forces
+        ):
+            gs.raise_exception("The SPH solver already has a viscosity force.")
+        self._non_pressure_forces.append(force)
+
     # ------------------------------------------------------------------------------------
     # ----------------------------------- simulation -------------------------------------
     # ------------------------------------------------------------------------------------
@@ -349,57 +381,14 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
 
     @qd.func
     def _task_compute_non_pressure_forces(self, i, j, ret: qd.template(), i_b):
-        i_m_i = self.particles_reordered[i, i_b].material
-        i_m_j = self.particles_reordered[j, i_b].material
-        mass_i = self.materials[i_m_i].mass
-        mass_j = self.materials[i_m_j].mass
+        for i_f in qd.static(range(len(self._non_pressure_forces))):
+            self._non_pressure_forces[i_f].func_fluid_pair(i, j, ret, i_b)
 
-        x_ij = self.particles_reordered[i, i_b].pos - self.particles_reordered[j, i_b].pos
-        dist = x_ij.norm()
-
-        # Surface tension (cohesion). The kernel is evaluated no closer than one particle size so that the attraction
-        # vanishes as particles touch instead of peaking at the kernel center.
-        effective_dist = qd.max(dist, self._particle_size)
-        ret.acc -= self.materials[i_m_i].surface_tension / mass_i * mass_j * x_ij * self.cubic_kernel(effective_dist)
-
-        # Viscosity, using the 2 * (d + 2) Laplacian approximation in 3D with a regularized denominator. The viscosity
-        # and the density are averaged over the pair, so that the forces of i on j and of j on i cancel out and the
-        # momentum is conserved across materials.
-        v_ij = (self.particles_reordered[i, i_b].vel - self.particles_reordered[j, i_b].vel).dot(x_ij)
-        rho_i = self.particles_reordered[i, i_b].density_norm * self.materials[i_m_i].rest_density
-        rho_j = self.particles_reordered[j, i_b].density_norm * self.materials[i_m_j].rest_density
-        viscosity_ij = 0.5 * (self.materials[i_m_i].viscosity + self.materials[i_m_j].viscosity)
-        grad_W = self.cubic_kernel_derivative(x_ij)
-        ret.acc += (
-            2.0
-            * (3.0 + 2.0)
-            * viscosity_ij
-            * (2.0 * mass_j / (rho_i + rho_j))
-            * v_ij
-            / (dist**2 + 0.01 * self._support_radius**2)
-            * grad_W
-        )
-
-        if qd.static(self._micropolar):
-            # The micro-rotation field only couples particles of the same material.
-            if i_m_i == i_m_j:
-                vorticity = self.materials[i_m_i].vorticity
-                inverse_microinertia = self.materials[i_m_i].inverse_microinertia
-                omega_ij = self.particles_reordered[i, i_b].angular_vel - self.particles_reordered[j, i_b].angular_vel
-                vel_ij = self.particles_reordered[i, i_b].vel - self.particles_reordered[j, i_b].vel
-
-                # Smoothing of the micro-rotation field between neighbors (XSPH-like angular viscosity).
-                ret.angular_acc -= (
-                    inverse_microinertia
-                    * self.materials[i_m_i].angular_viscosity
-                    / self._substep_dt
-                    * (mass_j / rho_j)
-                    * omega_ij
-                    * self.cubic_kernel(dist)
-                )
-                # Exchange between the curl of the velocity field and the micro-rotation field.
-                ret.acc += vorticity / rho_i * mass_j * omega_ij.cross(grad_W)
-                ret.angular_acc += vorticity / rho_i * inverse_microinertia * mass_j * vel_ij.cross(grad_W)
+    @qd.func
+    def _task_compute_boundary_non_pressure_forces(self, i, j, ret: qd.template(), i_b):
+        for i_f in qd.static(range(len(self._non_pressure_forces))):
+            if qd.static(self._non_pressure_forces[i_f].has_boundary_pair):
+                self._non_pressure_forces[i_f].func_boundary_pair(i, j, ret, i_b)
 
     @qd.kernel
     def _kernel_compute_non_pressure_forces(self, f: qd.i32, t: qd.f32):
@@ -415,46 +404,39 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                     i_b,
                 )
 
-                if qd.static(self._has_boundary):
-                    i_m = self.particles_reordered[i_p, i_b].material
-                    if self.materials[i_m].boundary_viscosity > 0.0:
-                        self.sh_boundary.for_all_neighbors_of_pos(
-                            i_p,
-                            self.particles_reordered[i_p, i_b].pos,
-                            -1,
-                            self.boundary_particles_reordered.pos,
-                            self._support_radius,
-                            ret,
-                            self._task_compute_boundary_viscosity_acc,
-                            i_b,
-                        )
+                if qd.static(self._has_non_pressure_boundary_pair):
+                    self.sh_boundary.for_all_neighbors_of_pos(
+                        i_p,
+                        self.particles_reordered[i_p, i_b].pos,
+                        -1,
+                        self.boundary_particles_reordered.pos,
+                        self._support_radius,
+                        ret,
+                        self._task_compute_boundary_non_pressure_forces,
+                        i_b,
+                    )
 
                 for i_ff in qd.static(range(len(self._ffs))):
                     ret.acc += self._ffs[i_ff].get_acc(
                         self.particles_reordered[i_p, i_b].pos, self.particles_reordered[i_p, i_b].vel, t, i_p
                     )
+                for i_f in qd.static(range(len(self._non_pressure_forces))):
+                    self._non_pressure_forces[i_f].func_particle(i_p, ret, i_b)
                 self.particles_reordered[i_p, i_b].acc = ret.acc
 
-                if qd.static(self._micropolar):
-                    # Decay of the micro-rotation towards zero, which balances the vorticity injected by the flow.
-                    i_m = self.particles_reordered[i_p, i_b].material
-                    ret.angular_acc -= (
-                        2.0
-                        * self.materials[i_m].inverse_microinertia
-                        * self.materials[i_m].vorticity
-                        * self.particles_reordered[i_p, i_b].angular_vel
-                    )
-                    self.particles_reordered[i_p, i_b].angular_acc = ret.angular_acc
+    @qd.kernel
+    def _kernel_integrate_non_pressure_forces(self):
+        """
+        Integrate the non-pressure accelerations into the velocities.
 
-        # Velocities and micro-rotations are integrated in a separate pass, since the accelerations above read the
-        # velocities and micro-rotations of the neighbors.
+        It is a separate pass from their computation, which reads the velocities of the neighbors, and it runs after
+        the solves of the non-pressure forces, which add to the accelerations.
+        """
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
                 self.particles_reordered[i_p, i_b].vel += self._substep_dt * self.particles_reordered[i_p, i_b].acc
-                if qd.static(self._micropolar):
-                    self.particles_reordered[i_p, i_b].angular_vel += (
-                        self._substep_dt * self.particles_reordered[i_p, i_b].angular_acc
-                    )
+                for i_f in qd.static(range(len(self._non_pressure_forces))):
+                    self._non_pressure_forces[i_f].func_integrate(i_p, i_b)
 
     @qd.kernel
     def _kernel_advect_position(self, f: qd.i32):
@@ -610,27 +592,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         if qd.static(self._has_movable_boundary):
             if ret.apply_boundary_force:
                 self._func_add_boundary_force(i, j, i_b, acc)
-
-    @qd.func
-    def _task_compute_boundary_viscosity_acc(self, i, j, ret: qd.template(), i_b):
-        # Akinci et al. 2012 boundary friction: the fluid-fluid viscosity term of [_task_compute_non_pressure_forces]
-        # with the boundary particle standing for a fluid particle of mass rho_0 * V_b at the velocity of the link.
-        i_m = self.particles_reordered[i, i_b].material
-        V_b = self.boundary_particles_reordered[j, i_b].volume
-        x_ib = self.particles_reordered[i, i_b].pos - self.boundary_particles_reordered[j, i_b].pos
-        v_ib = (self.particles_reordered[i, i_b].vel - self.boundary_particles_reordered[j, i_b].vel).dot(x_ib)
-        acc = (
-            2.0
-            * (3.0 + 2.0)
-            * self.materials[i_m].boundary_viscosity
-            * (V_b / self.particles_reordered[i, i_b].density_norm)
-            * v_ib
-            / (x_ib.norm_sqr() + 0.01 * self._support_radius**2)
-            * self.cubic_kernel_derivative(x_ib)
-        )
-        ret.acc += acc
-        if qd.static(self._has_movable_boundary):
-            self._func_add_boundary_force(i, j, i_b, acc)
 
     @qd.func
     def _task_compute_boundary_predicted_source(self, i, j, ret: qd.template(), i_b):
@@ -927,6 +888,13 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
 
         self._kernel_apply_pressure_acc(is_divergence)
 
+        if self._record_solver_stats:
+            solve_stats = self._solver_stats.divergence if is_divergence else self._solver_stats.density
+            solve_stats.n_iters += n_iters
+            # The divergence error is a rate, which the substep brings back to the unit of its tolerance.
+            solve_stats.error = avg_error * self._substep_dt if is_divergence else avg_error
+            solve_stats.time += self._lap_stats_time()
+
     # ------------------------------------------------------------------------------------
     # ------------------------------------- utils ----------------------------------------
     # ------------------------------------------------------------------------------------
@@ -995,6 +963,12 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
     # ------------------------------------------------------------------------------------
 
     def process_input(self, in_backward=False):
+        # Inputs are processed once per step, before its substeps, which is when the statistics of a step start.
+        if self._record_solver_stats:
+            self._solver_stats.clear()
+            for force in self._non_pressure_forces:
+                force.clear_stats()
+
         for entity in self.entities:
             entity.process_input(in_backward=in_backward)
 
@@ -1002,28 +976,58 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         for entity in self.entities[::-1]:
             entity.process_input_grad()
 
+    def _lap_stats_time(self):
+        """
+        Return the wall time elapsed since the previous call, once the device has run every kernel queued so far.
+
+        Consecutive calls split a substep into phases whose times add up to the time of the substep.
+        """
+        qd.sync()
+        time_prev = self._stats_time
+        self._stats_time = time.perf_counter()
+        return self._stats_time - time_prev
+
     def substep_pre_coupling(self, f):
         if self.is_active:
+            if self._record_solver_stats:
+                self._lap_stats_time()
             # The rigid solver runs its substep before this one, so the fluid sees the boundary at the end of the
             # substep, with the velocity it reaches there.
             if self._has_boundary:
                 self._kernel_update_boundary_particles(self.sim.rigid_solver.dyn_state.links)
+                if self._record_solver_stats:
+                    self._solver_stats.time_boundary += self._lap_stats_time()
             self._kernel_reorder_particles(f)
+            if self._record_solver_stats:
+                self._solver_stats.time_neighbor_search += self._lap_stats_time()
             self._kernel_compute_density_and_factor(f)
+            if self._record_solver_stats:
+                self._solver_stats.time_density += self._lap_stats_time()
             if not self._df_skip_div:
                 self._pressure_solve(is_divergence=True)
             self._kernel_compute_non_pressure_forces(f, self._sim.cur_t)
+            for force in self._non_pressure_forces:
+                force.solve()
+            self._kernel_integrate_non_pressure_forces()
+            if self._record_solver_stats:
+                self._solver_stats.time_non_pressure += self._lap_stats_time()
             self._pressure_solve(is_divergence=False)
             if self._has_movable_boundary:
                 self._kernel_apply_boundary_forces(self.sim.rigid_solver.dyn_state.links)
+                if self._record_solver_stats:
+                    self._solver_stats.time_boundary += self._lap_stats_time()
 
     def substep_pre_coupling_grad(self, f):
         pass
 
     def substep_post_coupling(self, f):
         if self.is_active:
+            if self._record_solver_stats:
+                self._lap_stats_time()
             self._kernel_advect_position(f)
             self._kernel_copy_from_reordered(f)
+            if self._record_solver_stats:
+                self._solver_stats.time_advection += self._lap_stats_time()
 
     def substep_post_coupling_grad(self, f):
         pass
@@ -1124,8 +1128,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             self.particles[i_p, i_b].material = material_idx
             self.particles[i_p, i_b].pressure_density2_norm_p = 0.0
             self.particles[i_p, i_b].pressure_density2_norm_d = 0.0
-            if qd.static(self._micropolar):
-                self.particles[i_p, i_b].angular_vel = qd.Vector.zero(gs.qd_float, 3)
 
         self.materials[material_idx].rest_volume = self._particle_volume
         self.materials[material_idx].mass = self._particle_volume * material.rest_density
@@ -1253,6 +1255,45 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
     @property
     def particle_radius(self):
         return self._particle_size / 2.0
+
+    @property
+    def solver_stats(self):
+        """
+        Statistics of the solver over the last simulation step: its solves and the time spent in each of its phases.
+
+        They are only recorded when the solver option `record_solver_stats` is enabled.
+        """
+        if not self._record_solver_stats:
+            gs.raise_exception("Solver statistics require the SPH option `record_solver_stats=True`.")
+        return self._solver_stats
+
+    @property
+    def is_recording_stats(self):
+        """
+        Whether the solver records statistics (see the SPH option `record_solver_stats`).
+        """
+        return self._record_solver_stats
+
+    @property
+    def non_pressure_forces(self):
+        """
+        The non-pressure forces of the solver, in the order it applies them.
+        """
+        return self._non_pressure_forces
+
+    @property
+    def has_boundary(self):
+        """
+        Whether rigid geoms are sampled with boundary particles, which the fluid interacts with.
+        """
+        return self._has_boundary
+
+    @property
+    def has_movable_boundary(self):
+        """
+        Whether some boundary particles belong to a link that moves under the forces of the fluid.
+        """
+        return self._has_movable_boundary
 
     @property
     def n_boundary_particles(self):

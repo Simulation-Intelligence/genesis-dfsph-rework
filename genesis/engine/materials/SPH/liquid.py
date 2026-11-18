@@ -12,7 +12,7 @@ class Liquid(Base):
     rest_density : float, optional
         The rest density (kg/m³). Default is 1000.0.
     viscosity : float, optional
-        The viscosity of the liquid. Default is 0.005.
+        The kinematic viscosity of the liquid (m^2/s). Default is 0.005.
     boundary_viscosity : float, optional
         Viscosity between the liquid and the rigid geoms it touches, which only applies to the default SPH solver.
         Higher values make the liquid stick to the walls and drag along moving geoms (no-slip), but require a smaller
@@ -20,15 +20,15 @@ class Liquid(Base):
     surface_tension : float, optional
         The surface tension of the liquid. Default is 0.01.
     vorticity : float, optional
-        Coupling strength between the flow and the micro-rotation of the particles, which only applies when the SPH
-        solver models micro-rotation (`micropolar=True`). Higher values inject more small-scale swirl, but too high
-        values make the flow noisy. Default is 0.01.
+        Coupling strength between the flow and the micro-rotation of the particles, which only applies when the scene
+        models micro-rotation (`scene.add_sph_force(gs.sph.Micropolar())`). Higher values inject more small-scale
+        swirl, but too high values make the flow noisy. Default is 0.01.
     angular_viscosity : float, optional
-        Viscosity of the micro-rotation field, which only applies when the SPH solver models micro-rotation. Higher
+        Viscosity of the micro-rotation field, which only applies when the scene models micro-rotation. Higher
         values smooth the micro-rotation between neighbors and keep the swirls coherent, but damp them faster.
         Default is 0.1.
     microinertia : float, optional
-        Micro-inertia of the particles, which only applies when the SPH solver models micro-rotation. Lower values let
+        Micro-inertia of the particles, which only applies when the scene models micro-rotation. Lower values let
         the micro-rotation follow the flow faster, but require a smaller time step to stay stable. Default is 2.0.
     sampler : str, optional
         Particle sampler. Defaults to 'regular' for numerical stability with SPH.

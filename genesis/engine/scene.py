@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from genesis.engine.entities.rigid_entity import RigidEntity
     from genesis.engine.sensors.base_sensor import Sensor
     from genesis.engine.simulator import Simulator
+    from genesis.engine.solvers.sph import NonPressureForce
     from genesis.options.sensors.options import SensorOptions, SensorT
     from genesis.recorders import Recorder
 
@@ -842,6 +843,30 @@ class Scene(RBC):
         force_field.scene = self
         self._sim._add_force_field(force_field)
         return force_field
+
+    @gs.assert_unbuilt
+    def add_sph_force(self, force: "NonPressureForce"):
+        """
+        Add a non-pressure force to the SPH fluids of the scene, such as micro-rotation or a custom force.
+
+        Surface tension and viscosity are applied without adding anything, as soon as a material has a positive
+        coefficient for them. Adding a viscosity force, such as `gs.sph.ImplicitViscosity`, selects how the viscosity
+        is integrated.
+
+        Parameters
+        ----------
+        force : gs.sph.NonPressureForce
+            The force to add to the scene.
+
+        Returns
+        -------
+        force : gs.sph.NonPressureForce
+            The added force.
+        """
+        if self.options.sph.use_legacy_solver:
+            gs.raise_exception("Non-pressure forces require the default SPH solver (`use_legacy_solver=False`).")
+        self._sim.sph_solver.add_non_pressure_force(force)
+        return force
 
     @gs.assert_unbuilt
     def build(

@@ -510,6 +510,7 @@ from .grad.creation_ops import *
 from .engine import states, materials, force_fields
 from .engine.mesh import Mesh
 from .engine.scene import Scene
+from .engine.solvers import sph
 
 from . import recorders
 

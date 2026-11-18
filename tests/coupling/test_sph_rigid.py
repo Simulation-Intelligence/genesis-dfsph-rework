@@ -175,7 +175,8 @@ def test_coupling_force_wakes_hibernated_link(n_envs, show_viewer):
     assert (ball_z > 0.15).all(), f"Submerged ball must wake up and float, got z={ball_z}"
 
 
-def test_boundary_viscosity_slows_sliding_liquid(show_viewer):
+@pytest.mark.parametrize("is_implicit", [False, True])
+def test_boundary_viscosity_slows_sliding_liquid(is_implicit, show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=2e-3,
@@ -185,6 +186,11 @@ def test_boundary_viscosity_slows_sliding_liquid(show_viewer):
             particle_size=0.02,
             lower_bound=(-0.5, -0.5, 0.0),
             upper_bound=(0.5, 0.5, 0.3),
+            max_divergence_error=1e-3,
+            max_density_error=5e-4,
+            max_divergence_solver_iterations=10,
+            max_density_solver_iterations=10,
+            record_solver_stats=True,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.0, -1.5, 0.8),
@@ -212,6 +218,8 @@ def test_boundary_viscosity_slows_sliding_liquid(show_viewer):
             boundary_viscosity=0.005,
         ),
     )
+    if is_implicit:
+        viscosity = scene.add_sph_force(gs.sph.ImplicitViscosity(max_error=1e-6))
     scene.build(n_envs=2)
 
     liquid_slip.set_particles_vel((1.0, 0.0, 0.0))
@@ -225,3 +233,44 @@ def test_boundary_viscosity_slows_sliding_liquid(show_viewer):
     vx_stick = liquid_stick.get_particles_vel()[..., 0].mean(dim=-1)
     assert (vx_slip > 0.99).all(), f"Liquid must slide freely without boundary viscosity, got vx={vx_slip}"
     assert (vx_stick < 0.9).all(), f"Boundary viscosity must slow the liquid down, got vx={vx_stick}"
+    # FIXME: Replace this reference by the analytical deceleration of the layer. Both integration schemes must land on
+    # it, since they converge to the same viscous acceleration at this small timestep.
+    assert ((vx_stick > 0.80) & (vx_stick < 0.83)).all(), f"Viscosity schemes must agree, got vx={vx_stick}"
+
+    # The statistics cover the last step alone, whose solves stop before their iteration bound once they meet their
+    # tolerance.
+    solver_stats = scene.sph_solver.solver_stats
+    for solve_stats, max_error in ((solver_stats.divergence, 1e-3), (solver_stats.density, 5e-4)):
+        assert 1 <= solve_stats.n_iters < 10
+        assert 0.0 <= solve_stats.error <= max_error
+        assert solve_stats.time > 0.0
+    # The scene has a fixed boundary and fluid, so every phase of the solver runs and takes time.
+    times_phase = (
+        solver_stats.time_neighbor_search,
+        solver_stats.time_boundary,
+        solver_stats.time_density,
+        solver_stats.time_non_pressure,
+        solver_stats.time_advection,
+    )
+    assert all(time_phase > 0.0 for time_phase in times_phase)
+    assert solver_stats.time_total > solver_stats.divergence.time + solver_stats.density.time + max(times_phase)
+
+    # An implicit viscosity reports its own solve, which stops below its tolerance on the relative residual.
+    if is_implicit:
+        assert 1 <= viscosity.stats.n_iters < viscosity.max_iterations
+        assert 0.0 <= viscosity.stats.error <= viscosity.max_error
+        assert 0.0 < viscosity.stats.time < solver_stats.time_non_pressure
+
+    scene_without_stats = gs.Scene(show_viewer=False)
+    with pytest.raises(gs.GenesisException):
+        scene_without_stats.sph_solver.solver_stats
+    scene_without_stats.add_sph_force(gs.sph.Micropolar())
+    with pytest.raises(gs.GenesisException):
+        scene_without_stats.add_sph_force(gs.sph.Micropolar())
+    scene_without_stats.add_sph_force(gs.sph.ExplicitViscosity())
+    with pytest.raises(gs.GenesisException):
+        scene_without_stats.add_sph_force(gs.sph.ImplicitViscosity())
+
+    scene_legacy = gs.Scene(sph_options=gs.options.SPHOptions(use_legacy_solver=True), show_viewer=False)
+    with pytest.raises(gs.GenesisException):
+        scene_legacy.add_sph_force(gs.sph.Micropolar())

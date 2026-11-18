@@ -793,11 +793,6 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
         when `warm_start` is enabled. Higher values save iterations on fluid at rest, but carry more of a pressure
         spike over, which makes impacts bouncier. Values above 1 overshoot and destabilize the fluid. Only used by
         the default solver. Defaults to 0.5.
-    micropolar : bool, optional
-        Whether to model the micro-rotation of the fluid particles, which restores the small-scale vortices that
-        particle-based fluids damp out, yielding livelier splashes and swirls. Its strength is set per material by
-        `vorticity`, `angular_viscosity` and `microinertia`. It costs one more neighbor pass per substep and
-        adds turbulent motion to slow, laminar flows. Only used by the default solver. Defaults to False.
     boundary_offset : float, optional
         Distance in meters by which the boundary particles sampled on rigid geoms are moved inside the geom, along its
         surface normal. Fluid particles rest about one particle spacing away from the boundary particles. With half
@@ -805,6 +800,13 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
         smaller offset leaves a visible gap between fluid and geom, and fluid sampled flush against the geom starts
         compressed and gets pushed away. Keep the offset below half the thickness of the thinnest coupled geom, or its
         two faces cross each other. Only used by the default solver. Defaults to half the particle size.
+    record_solver_stats : bool, optional
+        Whether to record statistics of the solver over the last step, available as `scene.sph_solver.solver_stats`:
+        the iteration count, the wall time and the final error of each pressure solve, the time spent in the other
+        phases of the solver (neighbor search, boundary, density, non-pressure forces, advection), and their total.
+        Useful to tune the tolerances and iteration bounds and to find what dominates the runtime, but timing a phase
+        waits for the device to finish it, which slows the simulation down on GPU. Only used by the default solver.
+        Defaults to False.
     """
 
     particle_size: PositiveFloat = 0.02
@@ -830,8 +832,8 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
     warm_start: StrictBool = True
     warm_start_density_mult: NonNegativeFloat = 0.5
     warm_start_divergence_mult: NonNegativeFloat = 0.5
-    micropolar: StrictBool = False
     boundary_offset: NonNegativeFloat | None = None
+    record_solver_stats: StrictBool = False
 
     _support_radius: float = PrivateAttr(default=0.0)
     _hash_grid_res: np.ndarray = PrivateAttr(default=None)
