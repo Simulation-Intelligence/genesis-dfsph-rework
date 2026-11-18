@@ -46,6 +46,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self._df_min_den_iters = options.min_density_solver_iterations
         self._df_skip_div = options.skip_divergence_solver
         self._df_warm_start = options.warm_start
+        self._df_warm_start_den_mult = options.warm_start_density_mult
+        self._df_warm_start_div_mult = options.warm_start_divergence_mult
         self._micropolar = options.micropolar
         self._df_eps = 1e-5
         # A particle with fewer neighbors sits at a free surface, where the divergence estimate is unreliable.
@@ -791,7 +793,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                     if qd.static(self._df_warm_start):
                         p_rho2 = 0.0
                         if source > 0.0:
-                            p_rho2 = 0.5 * qd.min(
+                            p_rho2 = self._df_warm_start_div_mult * qd.min(
                                 self.particles_reordered[i_p, i_b].pressure_density2_norm_d, 0.5 * inv_dt
                             )
                     self.particles_reordered[i_p, i_b].pressure_density2_norm_d = p_rho2
@@ -804,7 +806,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                         p_rho2 = 0.0
                         if density_adv > 1.0:
                             # The clamp bounds p * dt^2, which is what limits the warm-started velocity change.
-                            p_rho2 = 0.5 * qd.min(
+                            p_rho2 = self._df_warm_start_den_mult * qd.min(
                                 self.particles_reordered[i_p, i_b].pressure_density2_norm_p, 0.00025 * inv_dt * inv_dt
                             )
                     self.particles_reordered[i_p, i_b].pressure_density2_norm_p = p_rho2

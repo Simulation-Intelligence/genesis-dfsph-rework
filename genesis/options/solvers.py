@@ -779,9 +779,20 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
         saves time per substep, but the fluid becomes noisier and less stable, and the density solver may need more
         iterations to compensate. Only applies to the default (non-legacy) solver. Defaults to False.
     warm_start : bool, optional
-        Whether DFSPH starts each pressure solve from half the pressure of the previous substep. This reduces the
-        number of solver iterations for fluid at rest or in slow motion, but it can carry pressure spikes from
-        violent impacts over to the next substep. Defaults to True.
+        Whether DFSPH starts each pressure solve from a fraction of the pressure of the previous substep, set by
+        `warm_start_density_mult` and `warm_start_divergence_mult`. This reduces the number of solver iterations for
+        fluid at rest or in slow motion, but it can carry pressure spikes from violent impacts over to the next
+        substep. Defaults to True.
+    warm_start_density_mult : float, optional
+        Fraction of the density solve pressure of the previous substep that the next density solve starts from, when
+        `warm_start` is enabled. Higher values save iterations on fluid at rest, but carry more of a pressure spike
+        over, which makes impacts bouncier. Values above 1 overshoot and destabilize the fluid. Only used by the
+        default solver. Defaults to 0.5.
+    warm_start_divergence_mult : float, optional
+        Fraction of the divergence solve pressure of the previous substep that the next divergence solve starts from,
+        when `warm_start` is enabled. Higher values save iterations on fluid at rest, but carry more of a pressure
+        spike over, which makes impacts bouncier. Values above 1 overshoot and destabilize the fluid. Only used by
+        the default solver. Defaults to 0.5.
     micropolar : bool, optional
         Whether to model the micro-rotation of the fluid particles, which restores the small-scale vortices that
         particle-based fluids damp out, yielding livelier splashes and swirls. Its strength is set per material by
@@ -817,6 +828,8 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
     min_density_solver_iterations: PositiveInt = 1
     skip_divergence_solver: StrictBool = False
     warm_start: StrictBool = True
+    warm_start_density_mult: NonNegativeFloat = 0.5
+    warm_start_divergence_mult: NonNegativeFloat = 0.5
     micropolar: StrictBool = False
     boundary_offset: NonNegativeFloat | None = None
 
