@@ -800,6 +800,11 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
         smaller offset leaves a visible gap between fluid and geom, and fluid sampled flush against the geom starts
         compressed and gets pushed away. Keep the offset below half the thickness of the thinnest coupled geom, or its
         two faces cross each other. Only used by the default solver. Defaults to half the particle size.
+    max_neighbors : int, optional
+        Maximum number of fluid neighbors, and of boundary neighbors, that the solver keeps for each particle. Memory
+        grows with it, while a particle that exceeds it stops the simulation with an error. Fluid at rest has about
+        34 / `particle_volume_factor` fluid neighbors, and more under compression, at impacts or with a larger
+        `hash_grid_cell_size`. Only used by the default solver. Defaults to 96.
     fixed_solver_iterations : bool, optional
         Whether every iterative solve runs for its maximum number of iterations instead of stopping once it meets its
         error tolerance. Testing the tolerance makes the host wait for the device at every iteration on most GPUs,
@@ -840,6 +845,7 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
     warm_start_density_mult: NonNegativeFloat = 0.5
     warm_start_divergence_mult: NonNegativeFloat = 0.5
     boundary_offset: NonNegativeFloat | None = None
+    max_neighbors: PositiveInt = 96
     fixed_solver_iterations: StrictBool = False
     record_solver_stats: StrictBool = False
 

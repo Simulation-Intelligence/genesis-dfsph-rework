@@ -67,6 +67,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         # Upper bound on the number of boundary particles, which grows with the area of the simulation domain.
         self._max_n_boundary_particles = 5_000_000
         self._boundary_offset = options.boundary_offset
+        self._max_neighbors = options.max_neighbors
         self._n_boundary_particles = 0
         self._has_boundary = False
         # Whether some boundary particles belong to a link that moves under the forces of the fluid.
@@ -153,6 +154,19 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
 
         # Per-environment reductions of the DFSPH solver iterations.
         self.envs_n_active = qd.field(gs.qd_int, shape=(self._B,))
+
+        # Neighbor lists of the fluid particles, in reordered indices: the fluid particles and the boundary particles
+        # within the support radius of each one. They are built once per substep, after the particles are sorted by
+        # grid cell, so that every later pass visits the neighbors alone instead of every particle of the 27 cells
+        # around. A list holds at most `max_neighbors` entries.
+        self.neighbors = qd.field(gs.qd_int, shape=(self._n_particles, self._max_neighbors, self._B))
+        self.neighbors_count = qd.field(gs.qd_int, shape=(self._n_particles, self._B))
+        # Largest number of neighbors that a particle asked for in each environment, which exceeds `max_neighbors` when
+        # a list overflowed.
+        self.envs_max_n_neighbors = qd.field(gs.qd_int, shape=(self._B,))
+        if self._has_boundary:
+            self.boundary_neighbors = qd.field(gs.qd_int, shape=(self._n_particles, self._max_neighbors, self._B))
+            self.boundary_neighbors_count = qd.field(gs.qd_int, shape=(self._n_particles, self._B))
         self.envs_solver_error = qd.field(gs.qd_float, shape=(self._B,))
         # Loop condition and iteration count of the solve in progress, which stay on the device. They are ndarrays
         # because qd.graph.do_while requires the same physical ndarray on every call.
@@ -377,6 +391,73 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
 
                 self.particles_reordered[reordered_idx, i_b] = self.particles[i_p, i_b]
 
+    @qd.func
+    def _task_add_neighbor(self, i, j, ret: qd.template(), i_b):
+        if ret < self._max_neighbors:
+            self.neighbors[i, ret, i_b] = j
+        ret += 1
+
+    @qd.func
+    def _task_add_boundary_neighbor(self, i, j, ret: qd.template(), i_b):
+        if ret < self._max_neighbors:
+            self.boundary_neighbors[i, ret, i_b] = j
+        ret += 1
+
+    @qd.kernel
+    def _kernel_build_neighbor_lists(self):
+        """
+        List the fluid and boundary particles within the support radius of every fluid particle.
+
+        A list that would exceed its capacity is truncated, and the number of neighbors it asked for is recorded for
+        the solver to report (see `envs_max_n_neighbors`).
+        """
+        for i_p, i_b in qd.ndrange(self._n_particles, self._B):
+            if self.particles_reordered[i_p, i_b].active:
+                n_neighbors = 0
+                self.sh.for_all_neighbors(
+                    i_p, self.particles_reordered.pos, self._support_radius, n_neighbors, self._task_add_neighbor, i_b
+                )
+                self.neighbors_count[i_p, i_b] = qd.min(n_neighbors, self._max_neighbors)
+
+                if qd.static(self._has_boundary):
+                    n_boundary_neighbors = 0
+                    self.sh_boundary.for_all_neighbors_of_pos(
+                        i_p,
+                        self.particles_reordered[i_p, i_b].pos,
+                        -1,
+                        self.boundary_particles_reordered.pos,
+                        self._support_radius,
+                        n_boundary_neighbors,
+                        self._task_add_boundary_neighbor,
+                        i_b,
+                    )
+                    self.boundary_neighbors_count[i_p, i_b] = qd.min(n_boundary_neighbors, self._max_neighbors)
+                    n_neighbors = qd.max(n_neighbors, n_boundary_neighbors)
+
+                if n_neighbors > self._max_neighbors:
+                    qd.atomic_max(self.envs_max_n_neighbors[i_b], n_neighbors)
+
+    @qd.func
+    def func_for_all_neighbors(self, i_p, ret: qd.template(), task: qd.template(), i_b):
+        """
+        Call `task(i_p, j_p, ret, i_b)` for every fluid particle j_p within the support radius of the fluid particle.
+
+        Both indices refer to `particles_reordered`. The neighbors come from the list built for the current substep.
+        """
+        for i_n in range(self.neighbors_count[i_p, i_b]):
+            j_p = self.neighbors[i_p, i_n, i_b]
+            task(i_p, j_p, ret, i_b)
+
+    @qd.func
+    def func_for_all_boundary_neighbors(self, i_p, ret: qd.template(), task: qd.template(), i_b):
+        """
+        Call `task(i_p, j_bp, ret, i_b)` for every boundary particle j_bp within the support radius of the fluid
+        particle, with j_bp an index of `boundary_particles_reordered`.
+        """
+        for i_n in range(self.boundary_neighbors_count[i_p, i_b]):
+            j_bp = self.boundary_neighbors[i_p, i_n, i_b]
+            task(i_p, j_bp, ret, i_b)
+
     @qd.kernel
     def _kernel_copy_from_reordered(self, f: qd.i32):
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
@@ -400,26 +481,10 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
                 ret = qd.Struct(acc=self._gravity[i_b], angular_acc=qd.Vector.zero(gs.qd_float, 3))
-                self.sh.for_all_neighbors(
-                    i_p,
-                    self.particles_reordered.pos,
-                    self._support_radius,
-                    ret,
-                    self._task_compute_non_pressure_forces,
-                    i_b,
-                )
+                self.func_for_all_neighbors(i_p, ret, self._task_compute_non_pressure_forces, i_b)
 
                 if qd.static(self._has_non_pressure_boundary_pair):
-                    self.sh_boundary.for_all_neighbors_of_pos(
-                        i_p,
-                        self.particles_reordered[i_p, i_b].pos,
-                        -1,
-                        self.boundary_particles_reordered.pos,
-                        self._support_radius,
-                        ret,
-                        self._task_compute_boundary_non_pressure_forces,
-                        i_b,
-                    )
+                    self.func_for_all_boundary_neighbors(i_p, ret, self._task_compute_boundary_non_pressure_forces, i_b)
 
                 for i_ff in qd.static(range(len(self._ffs))):
                     ret.acc += self._ffs[i_ff].get_acc(
@@ -636,26 +701,10 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                     grad_p_i=qd.Vector.zero(gs.qd_float, 3),
                     n_neighbors=0,
                 )
-                self.sh.for_all_neighbors(
-                    i_p,
-                    self.particles_reordered.pos,
-                    self._support_radius,
-                    ret,
-                    self._task_compute_density_and_factor,
-                    i_b,
-                )
+                self.func_for_all_neighbors(i_p, ret, self._task_compute_density_and_factor, i_b)
 
                 if qd.static(self._has_boundary):
-                    self.sh_boundary.for_all_neighbors_of_pos(
-                        i_p,
-                        self.particles_reordered[i_p, i_b].pos,
-                        -1,
-                        self.boundary_particles_reordered.pos,
-                        self._support_radius,
-                        ret,
-                        self._task_compute_boundary_density_and_factor,
-                        i_b,
-                    )
+                    self.func_for_all_boundary_neighbors(i_p, ret, self._task_compute_boundary_density_and_factor, i_b)
 
                 sum_grad_p_k = ret.sum_grad_p_k + ret.grad_p_i.norm_sqr()
                 factor = gs.qd_float(0.0)
@@ -692,22 +741,11 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             is_divergence=is_divergence,
             apply_boundary_force=apply_boundary_force,
         )
-        self.sh.for_all_neighbors(
-            i_p, self.particles_reordered.pos, self._support_radius, ret, self._task_compute_pressure_acc, i_b
-        )
+        self.func_for_all_neighbors(i_p, ret, self._task_compute_pressure_acc, i_b)
 
         if qd.static(self._has_boundary):
             if qd.abs(ret.p_rho2_i) > self._df_eps:
-                self.sh_boundary.for_all_neighbors_of_pos(
-                    i_p,
-                    self.particles_reordered[i_p, i_b].pos,
-                    -1,
-                    self.boundary_particles_reordered.pos,
-                    self._support_radius,
-                    ret,
-                    self._task_compute_boundary_pressure_acc,
-                    i_b,
-                )
+                self.func_for_all_boundary_neighbors(i_p, ret, self._task_compute_boundary_pressure_acc, i_b)
 
         self.particles_reordered[i_p, i_b].pressure_acc = ret.acc
 
@@ -724,25 +762,11 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
                 density_change = gs.qd_float(0.0)
-                self.sh.for_all_neighbors(
-                    i_p,
-                    self.particles_reordered.pos,
-                    self._support_radius,
-                    density_change,
-                    self._task_compute_density_change,
-                    i_b,
-                )
+                self.func_for_all_neighbors(i_p, density_change, self._task_compute_density_change, i_b)
 
                 if qd.static(self._has_boundary):
-                    self.sh_boundary.for_all_neighbors_of_pos(
-                        i_p,
-                        self.particles_reordered[i_p, i_b].pos,
-                        -1,
-                        self.boundary_particles_reordered.pos,
-                        self._support_radius,
-                        density_change,
-                        self._task_compute_boundary_density_change,
-                        i_b,
+                    self.func_for_all_boundary_neighbors(
+                        i_p, density_change, self._task_compute_boundary_density_change, i_b
                     )
 
                 factor = self.particles_reordered[i_p, i_b].alpha_factor_adj
@@ -807,25 +831,11 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
                 predicted_source = gs.qd_float(0.0)
-                self.sh.for_all_neighbors(
-                    i_p,
-                    self.particles_reordered.pos,
-                    self._support_radius,
-                    predicted_source,
-                    self._task_compute_predicted_source,
-                    i_b,
-                )
+                self.func_for_all_neighbors(i_p, predicted_source, self._task_compute_predicted_source, i_b)
 
                 if qd.static(self._has_boundary):
-                    self.sh_boundary.for_all_neighbors_of_pos(
-                        i_p,
-                        self.particles_reordered[i_p, i_b].pos,
-                        -1,
-                        self.boundary_particles_reordered.pos,
-                        self._support_radius,
-                        predicted_source,
-                        self._task_compute_boundary_predicted_source,
-                        i_b,
+                    self.func_for_all_boundary_neighbors(
+                        i_p, predicted_source, self._task_compute_boundary_predicted_source, i_b
                     )
 
                 self.particles_reordered[i_p, i_b].predicted_source = predicted_source
@@ -1052,6 +1062,16 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 if self._record_solver_stats:
                     self._solver_stats.time_boundary += self._lap_stats_time()
             self._kernel_reorder_particles(f)
+            self._kernel_build_neighbor_lists()
+            # A truncated neighbor list silently drops interactions, so it is reported, at the rate the simulator
+            # checks the other solvers for errors, since reading it waits for the device.
+            if self._sim._cur_substep_global % gs.engine.simulator.RATE_CHECK_ERRNO == 0:
+                max_n_neighbors = qd_to_numpy(self.envs_max_n_neighbors).max()
+                if max_n_neighbors > self._max_neighbors:
+                    gs.raise_exception(
+                        f"An SPH particle has {max_n_neighbors} neighbors, above the capacity of its neighbor list "
+                        f"({self._max_neighbors}). Please increase the SPH option `max_neighbors`."
+                    )
             if self._record_solver_stats:
                 self._solver_stats.time_neighbor_search += self._lap_stats_time()
             self._kernel_compute_density_and_factor(f)

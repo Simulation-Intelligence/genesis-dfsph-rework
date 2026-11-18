@@ -96,14 +96,7 @@ class ImplicitViscosity(Viscosity):
         Store the image of the search direction by the scaled system for the fluid particle i.
         """
         off_diag = qd.Vector.zero(gs.qd_float, 3)
-        self._solver.sh.for_all_neighbors(
-            i,
-            self._solver.particles_reordered.pos,
-            self._solver.support_radius,
-            off_diag,
-            self._task_compute_off_diag_p,
-            i_b,
-        )
+        self._solver.func_for_all_neighbors(i, off_diag, self._task_compute_off_diag_p, i_b)
         i_m = self._solver.particles_reordered[i, i_b].material
         self.cg_Ap[i, i_b] = self._solver.materials[i_m].mass * (
             self.diag[i, i_b] @ self.cg_p[i, i_b] + self._solver.substep_dt * off_diag
@@ -122,25 +115,9 @@ class ImplicitViscosity(Viscosity):
         for i_p, i_b in qd.ndrange(self.cg_x.shape[0], self.cg_x.shape[1]):
             if self._solver.particles_reordered[i_p, i_b].active:
                 ret = qd.Struct(L_ii=qd.Matrix.zero(gs.qd_float, 3, 3), acc_rhs=qd.Vector.zero(gs.qd_float, 3))
-                self._solver.sh.for_all_neighbors(
-                    i_p,
-                    self._solver.particles_reordered.pos,
-                    self._solver.support_radius,
-                    ret,
-                    self._task_compute_diag,
-                    i_b,
-                )
+                self._solver.func_for_all_neighbors(i_p, ret, self._task_compute_diag, i_b)
                 if qd.static(self._has_boundary_viscosity):
-                    self._solver.sh_boundary.for_all_neighbors_of_pos(
-                        i_p,
-                        self._solver.particles_reordered[i_p, i_b].pos,
-                        -1,
-                        self._solver.boundary_particles_reordered.pos,
-                        self._solver.support_radius,
-                        ret,
-                        self._task_compute_boundary_diag,
-                        i_b,
-                    )
+                    self._solver.func_for_all_boundary_neighbors(i_p, ret, self._task_compute_boundary_diag, i_b)
 
                 diag = qd.Matrix.identity(gs.qd_float, 3) - self._solver.substep_dt * ret.L_ii
                 self.diag[i_p, i_b] = diag
@@ -231,16 +208,7 @@ class ImplicitViscosity(Viscosity):
                 if qd.static(self._has_boundary_viscosity and self._solver.has_movable_boundary):
                     # The links react to the viscous acceleration at the solved velocity.
                     vel = self.cg_x[i_p, i_b]
-                    self._solver.sh_boundary.for_all_neighbors_of_pos(
-                        i_p,
-                        self._solver.particles_reordered[i_p, i_b].pos,
-                        -1,
-                        self._solver.boundary_particles_reordered.pos,
-                        self._solver.support_radius,
-                        vel,
-                        self._task_apply_boundary_force,
-                        i_b,
-                    )
+                    self._solver.func_for_all_boundary_neighbors(i_p, vel, self._task_apply_boundary_force, i_b)
 
     @qd.kernel(graph=True)
     def _kernel_solve(

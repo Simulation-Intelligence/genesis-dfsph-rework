@@ -12,7 +12,9 @@ class NonPressureForce(RBC):
     and its neighbors, lets each force add its contribution to the acceleration of the particle, runs the solve of each
     force, then integrates the accelerations into the velocities. A subclass overrides the hooks it needs and leaves
     the others alone. The hooks read the particles through `self.solver` (`particles_reordered`, `materials`,
-    `boundary_particles_reordered` and the smoothing kernels), which are developer API of the solver.
+    `boundary_particles_reordered` and the smoothing kernels), which are developer API of the solver. A force with a
+    pass of its own visits the neighbors through `solver.func_for_all_neighbors` and
+    `solver.func_for_all_boundary_neighbors`.
     """
 
     # Whether `func_boundary_pair` contributes, which decides whether the solver visits the boundary neighbors at all.

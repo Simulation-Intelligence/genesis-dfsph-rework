@@ -40,7 +40,8 @@ class SPHSolverStats:
     density : SPHSolveStats
         Statistics of the density solve.
     time_neighbor_search : float
-        Time spent building the spatial hash grid of the fluid particles and sorting them by grid cell.
+        Time spent building the spatial hash grid of the fluid particles, sorting them by grid cell, and listing the
+        neighbors of each one.
     time_boundary : float
         Time spent on the boundary particles of the rigid geoms: moving them with their links, building their spatial
         hash grid, and applying the forces of the fluid to the links.
