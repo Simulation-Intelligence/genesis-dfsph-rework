@@ -19,7 +19,14 @@ from genesis.utils.misc import qd_to_numpy, tensor_to_array
 from genesis.utils.point_cloud import sample_mesh_point_cloud
 
 from .base_solver import GravityMixin, Solver, TimeBasedMixin
-from .sph import ExplicitViscosity, NonPressureForce, SPHSolverStats, SurfaceTension, Viscosity
+from .sph import (
+    ExplicitViscosity,
+    ImplicitViscosity,
+    NonPressureForce,
+    SPHSolverStats,
+    SurfaceTension,
+    Viscosity,
+)
 
 
 @qd.data_oriented
@@ -298,7 +305,16 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             materials = [entity.material for entity in self.entities]
             if not any(isinstance(force, Viscosity) for force in self._non_pressure_forces):
                 if any(material.viscosity > 0.0 or material.boundary_viscosity > 0.0 for material in materials):
-                    self._non_pressure_forces.insert(0, ExplicitViscosity())
+                    # The explicit integration is the cheapest one, and it blows up above its stable timestep.
+                    stable_dt = ExplicitViscosity.compute_stable_dt(self)
+                    if self.substep_dt > stable_dt:
+                        gs.logger.info(
+                            f"SPH viscosity is integrated implicitly, since the timestep ({self.substep_dt:.4g}) is "
+                            f"larger than the stable timestep of its explicit integration ({stable_dt:.4g})."
+                        )
+                        self._non_pressure_forces.insert(0, ImplicitViscosity())
+                    else:
+                        self._non_pressure_forces.insert(0, ExplicitViscosity())
             if not any(isinstance(force, SurfaceTension) for force in self._non_pressure_forces):
                 if any(material.surface_tension > 0.0 for material in materials):
                     self._non_pressure_forces.insert(0, SurfaceTension())

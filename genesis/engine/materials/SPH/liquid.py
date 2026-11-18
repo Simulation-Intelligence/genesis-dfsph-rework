@@ -12,11 +12,14 @@ class Liquid(Base):
     rest_density : float, optional
         The rest density (kg/m³). Default is 1000.0.
     viscosity : float, optional
-        The kinematic viscosity of the liquid (m^2/s). Default is 0.005.
+        The kinematic viscosity of the liquid (m^2/s). With the default SPH solver, a viscosity too high for the
+        timestep is integrated implicitly, which stays stable but costs an iterative solve per substep. Default is
+        0.005.
     boundary_viscosity : float, optional
         Viscosity between the liquid and the rigid geoms it touches, which only applies to the default SPH solver.
-        Higher values make the liquid stick to the walls and drag along moving geoms (no-slip), but require a smaller
-        time step to stay stable. Zero lets the liquid slide freely along the walls. Default is 0.0.
+        Higher values make the liquid stick to the walls and drag along moving geoms (no-slip), but past the
+        stability limit of the timestep they cost an iterative solve per substep. Zero lets the liquid slide freely
+        along the walls. Default is 0.0.
     surface_tension : float, optional
         The surface tension of the liquid. Default is 0.01.
     vorticity : float, optional

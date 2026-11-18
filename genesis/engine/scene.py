@@ -850,8 +850,9 @@ class Scene(RBC):
         Add a non-pressure force to the SPH fluids of the scene, such as micro-rotation or a custom force.
 
         Surface tension and viscosity are applied without adding anything, as soon as a material has a positive
-        coefficient for them. Adding a viscosity force, such as `gs.sph.ImplicitViscosity`, selects how the viscosity
-        is integrated.
+        coefficient for them. Viscosity is then integrated explicitly while the timestep allows it, and implicitly
+        above the stability limit of the explicit integration. Adding a viscosity force (`gs.sph.ExplicitViscosity` or
+        `gs.sph.ImplicitViscosity`) imposes one of them and sets its parameters.
 
         Parameters
         ----------

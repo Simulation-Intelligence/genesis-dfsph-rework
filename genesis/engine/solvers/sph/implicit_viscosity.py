@@ -18,7 +18,9 @@ class ImplicitViscosity(Viscosity):
     It follows Weiler et al. 2018, "A Physically Consistent Implicit Viscosity Solver for SPH Fluids". Its strength is
     set per material by `viscosity` between fluid particles and by `boundary_viscosity` against the rigid geoms. It
     stays stable at any viscosity and timestep, which suits highly viscous fluids such as honey or mud, but every
-    substep pays for an iterative solve that visits the neighbors once per iteration.
+    substep pays for an iterative solve that visits the neighbors once per iteration. A scene with no viscosity force
+    gets this one on its own, with its default parameters, when the timestep exceeds the stability limit of the
+    explicit viscosity.
 
     Parameters
     ----------

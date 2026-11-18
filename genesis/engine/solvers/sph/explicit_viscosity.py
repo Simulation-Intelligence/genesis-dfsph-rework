@@ -11,18 +11,35 @@ class ExplicitViscosity(Viscosity):
 
     Its strength is set per material by `viscosity` between fluid particles and by `boundary_viscosity` against the
     rigid geoms. It costs no more than visiting the neighbors once, but it is only stable below a timestep that shrinks
-    as the viscosity grows, so highly viscous fluids need many substeps. The solver adds this force on its own when a
-    material has a positive viscosity and the scene has no other viscosity force.
+    as the viscosity grows, so highly viscous fluids need many substeps. A scene with no viscosity force gets this one
+    on its own when a material has a positive viscosity and the timestep is within that stability limit.
     """
+
+    @staticmethod
+    def compute_stable_dt(solver):
+        """
+        Largest timestep at which the explicit viscosity of the fluids of the solver is stable.
+
+        Parameters
+        ----------
+        solver : SPHSolver
+            The solver, whose entities and support radius set the limit.
+
+        Returns
+        -------
+        stable_dt : float
+            The stable timestep in seconds, infinite when no material is viscous.
+        """
+        viscosity_max = max(
+            max(entity.material.viscosity, entity.material.boundary_viscosity) for entity in solver.entities
+        )
+        return 0.01 * solver.support_radius**2 / viscosity_max if viscosity_max > 0.0 else float("inf")
 
     def build(self, solver):
         super().build(solver)
         self.has_boundary_pair = self._has_boundary_viscosity
 
-        viscosity_max = max(
-            max(entity.material.viscosity, entity.material.boundary_viscosity) for entity in solver.entities
-        )
-        stable_dt = 0.01 * solver.support_radius**2 / viscosity_max if viscosity_max > 0.0 else float("inf")
+        stable_dt = self.compute_stable_dt(solver)
         if solver.substep_dt > stable_dt:
             gs.logger.warning(
                 f"Current timestep ({solver.substep_dt:.4g}) is larger than the stable timestep ({stable_dt:.4g}) of "
