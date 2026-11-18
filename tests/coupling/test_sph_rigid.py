@@ -175,8 +175,8 @@ def test_coupling_force_wakes_hibernated_link(n_envs, show_viewer):
     assert (ball_z > 0.15).all(), f"Submerged ball must wake up and float, got z={ball_z}"
 
 
-@pytest.mark.parametrize("is_implicit", [False, True])
-def test_boundary_viscosity_slows_sliding_liquid(is_implicit, show_viewer):
+@pytest.mark.parametrize("is_implicit, fixed_solver_iterations", [(False, False), (True, False), (True, True)])
+def test_boundary_viscosity_slows_sliding_liquid(is_implicit, fixed_solver_iterations, show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=2e-3,
@@ -190,6 +190,7 @@ def test_boundary_viscosity_slows_sliding_liquid(is_implicit, show_viewer):
             max_density_error=5e-4,
             max_divergence_solver_iterations=10,
             max_density_solver_iterations=10,
+            fixed_solver_iterations=fixed_solver_iterations,
             record_solver_stats=True,
         ),
         viewer_options=gs.options.ViewerOptions(
@@ -219,7 +220,7 @@ def test_boundary_viscosity_slows_sliding_liquid(is_implicit, show_viewer):
         ),
     )
     if is_implicit:
-        viscosity = scene.add_sph_force(gs.sph.ImplicitViscosity(max_error=1e-6))
+        viscosity = scene.add_sph_force(gs.sph.ImplicitViscosity(max_iterations=20, max_error=1e-6))
     scene.build(n_envs=2)
 
     liquid_slip.set_particles_vel((1.0, 0.0, 0.0))
@@ -237,11 +238,14 @@ def test_boundary_viscosity_slows_sliding_liquid(is_implicit, show_viewer):
     # it, since they converge to the same viscous acceleration at this small timestep.
     assert ((vx_stick > 0.80) & (vx_stick < 0.83)).all(), f"Viscosity schemes must agree, got vx={vx_stick}"
 
-    # The statistics cover the last step alone, whose solves stop before their iteration bound once they meet their
-    # tolerance.
+    # The statistics cover the last step alone. Its solves stop before their iteration bound once they meet their
+    # tolerance, unless the iteration count is fixed, in which case they run to the bound.
     solver_stats = scene.sph_solver.solver_stats
     for solve_stats, max_error in ((solver_stats.divergence, 1e-3), (solver_stats.density, 5e-4)):
-        assert 1 <= solve_stats.n_iters < 10
+        if fixed_solver_iterations:
+            assert solve_stats.n_iters == 10
+        else:
+            assert 1 <= solve_stats.n_iters < 10
         assert 0.0 <= solve_stats.error <= max_error
         assert solve_stats.time > 0.0
     # The scene has a fixed boundary and fluid, so every phase of the solver runs and takes time.
@@ -257,7 +261,10 @@ def test_boundary_viscosity_slows_sliding_liquid(is_implicit, show_viewer):
 
     # An implicit viscosity reports its own solve, which stops below its tolerance on the relative residual.
     if is_implicit:
-        assert 1 <= viscosity.stats.n_iters < viscosity.max_iterations
+        if fixed_solver_iterations:
+            assert viscosity.stats.n_iters == viscosity.max_iterations
+        else:
+            assert 1 <= viscosity.stats.n_iters < viscosity.max_iterations
         assert 0.0 <= viscosity.stats.error <= viscosity.max_error
         assert 0.0 < viscosity.stats.time < solver_stats.time_non_pressure
 

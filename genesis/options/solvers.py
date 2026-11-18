@@ -800,6 +800,13 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
         smaller offset leaves a visible gap between fluid and geom, and fluid sampled flush against the geom starts
         compressed and gets pushed away. Keep the offset below half the thickness of the thinnest coupled geom, or its
         two faces cross each other. Only used by the default solver. Defaults to half the particle size.
+    fixed_solver_iterations : bool, optional
+        Whether every iterative solve runs for its maximum number of iterations instead of stopping once it meets its
+        error tolerance. Testing the tolerance makes the host wait for the device at every iteration on most GPUs,
+        which a fixed iteration count avoids, so this is faster when the solves use most of their iterations anyway.
+        It wastes time when they would converge early, and the tolerances and minimum iteration counts are ignored, so
+        lower the maximum iteration counts to what the scene needs. Only used by the default solver. Defaults to
+        False.
     record_solver_stats : bool, optional
         Whether to record statistics of the solver over the last step, available as `scene.sph_solver.solver_stats`:
         the iteration count, the wall time and the final error of each pressure solve, the time spent in the other
@@ -833,6 +840,7 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
     warm_start_density_mult: NonNegativeFloat = 0.5
     warm_start_divergence_mult: NonNegativeFloat = 0.5
     boundary_offset: NonNegativeFloat | None = None
+    fixed_solver_iterations: StrictBool = False
     record_solver_stats: StrictBool = False
 
     _support_radius: float = PrivateAttr(default=0.0)

@@ -1,8 +1,11 @@
 import time
 
+import numpy as np
+
 import quadrants as qd
 
 import genesis as gs
+from genesis.utils.misc import qd_to_numpy
 
 from .stats import SPHSolveStats
 from .viscosity import Viscosity
@@ -20,7 +23,8 @@ class ImplicitViscosity(Viscosity):
     Parameters
     ----------
     max_iterations : int, optional
-        Maximum number of iterations of the solve per substep. Defaults to 100.
+        Maximum number of iterations of the solve per substep, which is the number it always runs when the SPH option
+        `fixed_solver_iterations` is set. Defaults to 100.
     max_error : float, optional
         Residual of the linear system, relative to its right-hand side, below which the solve stops. Lower values
         follow the viscosity more faithfully but take more iterations. Defaults to 0.01.
@@ -59,6 +63,9 @@ class ImplicitViscosity(Viscosity):
         self.envs_pAp = qd.field(gs.qd_float, shape=(solver._B,))
         self.envs_r_norm2 = qd.field(gs.qd_float, shape=(solver._B,))
         self.envs_rhs_norm2 = qd.field(gs.qd_float, shape=(solver._B,))
+        # Loop condition and iteration count of the solve, see solve_counter in sph_solver.py.
+        self.solve_counter = qd.ndarray(qd.i32, shape=())
+        self.solve_n_iters = qd.ndarray(qd.i32, shape=())
 
     @property
     def particle_fields(self):
@@ -103,17 +110,9 @@ class ImplicitViscosity(Viscosity):
         )
 
     @qd.func
-    def _func_max_rel_residual(self):
-        max_rel_residual = gs.qd_float(0.0)
-        for i_b in range(self.envs_rz.shape[0]):
-            if self.envs_rhs_norm2[i_b] > 0.0:
-                qd.atomic_max(max_rel_residual, qd.sqrt(self.envs_r_norm2[i_b] / self.envs_rhs_norm2[i_b]))
-        return max_rel_residual
-
-    @qd.kernel
-    def _kernel_init_solve(self) -> float:
+    def _func_init_solve(self):
         """
-        Assemble the system and the initial state of the CG iterations, and return the initial relative residual.
+        Assemble the system and the initial state of the CG iterations.
         """
         for i_b in range(self.envs_rz.shape[0]):
             self.envs_rz[i_b] = 0.0
@@ -170,12 +169,10 @@ class ImplicitViscosity(Viscosity):
                 self.envs_r_norm2[i_b] += r.norm_sqr()
                 self.envs_rhs_norm2[i_b] += rhs.norm_sqr()
 
-        return self._func_max_rel_residual()
-
-    @qd.kernel
-    def _kernel_solve_iteration(self) -> float:
+    @qd.func
+    def _func_solve_iteration(self):
         """
-        Run one CG iteration in every environment and return the worst relative residual over the environments.
+        Run one CG iteration in every environment, leaving the squared norm of its residual in `envs_r_norm2`.
         """
         for i_b in range(self.envs_rz.shape[0]):
             self.envs_pAp[i_b] = 0.0
@@ -213,8 +210,6 @@ class ImplicitViscosity(Viscosity):
         for i_b in range(self.envs_rz.shape[0]):
             self.envs_rz[i_b] = self.envs_rz_next[i_b]
 
-        return self._func_max_rel_residual()
-
     @qd.func
     def _task_apply_boundary_force(self, i, j, ret: qd.template(), i_b):
         x_ib = self._solver.particles_reordered[i, i_b].pos - self._solver.boundary_particles_reordered[j, i_b].pos
@@ -222,8 +217,8 @@ class ImplicitViscosity(Viscosity):
         acc = v_ib.dot(x_ib) * self.func_boundary_pair_weight(i, j, i_b)
         self._solver._func_add_boundary_force(i, j, i_b, acc)
 
-    @qd.kernel
-    def _kernel_apply_solve(self):
+    @qd.func
+    def _func_apply_solve(self):
         """
         Add the acceleration that brings every velocity to its solved value, and return its reaction to the links.
         """
@@ -247,23 +242,77 @@ class ImplicitViscosity(Viscosity):
                         i_b,
                     )
 
+    @qd.kernel(graph=True)
+    def _kernel_solve(
+        self,
+        counter: qd.types.ndarray(qd.i32, ndim=0),
+        n_iters: qd.types.ndarray(qd.i32, ndim=0),
+        n_iters_max: int,
+        max_error: float,
+    ):
+        """
+        Run the solve until the relative residual of every environment is within `max_error`, captured as one graph.
+
+        The convergence test runs on the device (see SPHSolver._kernel_pressure_solve). `n_iters` receives the number
+        of iterations, of which there is at least one and at most `n_iters_max`.
+        """
+        self._func_init_solve()
+        for _ in range(1):
+            counter[()] = 1
+            n_iters[()] = 0
+
+        while qd.graph.do_while(counter):
+            self._func_solve_iteration()
+            for _ in range(1):
+                n_iters[()] = n_iters[()] + 1
+                is_converged = True
+                for i_b in range(self.envs_rz.shape[0]):
+                    if self.envs_r_norm2[i_b] > max_error * max_error * self.envs_rhs_norm2[i_b]:
+                        is_converged = False
+                if is_converged or n_iters[()] >= n_iters_max:
+                    counter[()] = 0
+
+        self._func_apply_solve()
+
+    @qd.kernel
+    def _kernel_begin_solve(self):
+        """Run _func_init_solve on its own, outside the graph that captures it."""
+        self._func_init_solve()
+
+    @qd.kernel
+    def _kernel_iterate_solve(self):
+        """Run _func_solve_iteration on its own, outside the graph that captures it."""
+        self._func_solve_iteration()
+
+    @qd.kernel
+    def _kernel_end_solve(self):
+        """Run _func_apply_solve on its own, outside the graph that captures it."""
+        self._func_apply_solve()
+
     def solve(self):
         if self.is_recording_stats:
             # The kernels queued so far would otherwise be timed as part of this solve.
             qd.sync()
             time_start = time.perf_counter()
 
-        n_iters = 0
-        error = self._kernel_init_solve()
-        while error > self._max_error and n_iters < self._max_iterations:
-            error = self._kernel_solve_iteration()
-            n_iters += 1
-        gs.logger.debug(f"SPH implicit viscosity solve: {n_iters} iterations, relative residual {error:.4g}")
-
-        self._kernel_apply_solve()
+        if self._solver.has_fixed_solver_iterations:
+            # See SPHSolver._pressure_solve.
+            self._kernel_begin_solve()
+            for _ in range(self._max_iterations):
+                self._kernel_iterate_solve()
+            self._kernel_end_solve()
+        else:
+            self._kernel_solve(self.solve_counter, self.solve_n_iters, self._max_iterations, self._max_error)
 
         if self.is_recording_stats:
             qd.sync()
+            n_iters = self._max_iterations
+            if not self._solver.has_fixed_solver_iterations:
+                n_iters = int(qd_to_numpy(self.solve_n_iters))
+            envs_r_norm2, envs_rhs_norm2 = qd_to_numpy(self.envs_r_norm2), qd_to_numpy(self.envs_rhs_norm2)
+            # An environment with a null right-hand side has a fluid at rest, whose solve is exact.
+            error = np.sqrt((envs_r_norm2 / np.maximum(envs_rhs_norm2, gs.EPS)).max())
+            gs.logger.debug(f"SPH implicit viscosity solve: {n_iters} iterations, relative residual {error:.4g}")
             self._stats.n_iters += n_iters
             self._stats.error = error
             self._stats.time += time.perf_counter() - time_start

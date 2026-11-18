@@ -15,7 +15,7 @@ from genesis.engine.entities import SPHEntity
 from genesis.engine.materials import SPH
 from genesis.engine.states.solvers import SPHSolverState
 from genesis.utils import array_class
-from genesis.utils.misc import tensor_to_array
+from genesis.utils.misc import qd_to_numpy, tensor_to_array
 from genesis.utils.point_cloud import sample_mesh_point_cloud
 
 from .base_solver import GravityMixin, Solver, TimeBasedMixin
@@ -51,6 +51,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self._df_warm_start_den_mult = options.warm_start_density_mult
         self._df_warm_start_div_mult = options.warm_start_divergence_mult
         self._non_pressure_forces = []
+        self._fixed_solver_iterations = options.fixed_solver_iterations
         self._record_solver_stats = options.record_solver_stats
         self._solver_stats = SPHSolverStats()
         self._stats_time = 0.0
@@ -153,6 +154,10 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         # Per-environment reductions of the DFSPH solver iterations.
         self.envs_n_active = qd.field(gs.qd_int, shape=(self._B,))
         self.envs_solver_error = qd.field(gs.qd_float, shape=(self._B,))
+        # Loop condition and iteration count of the solve in progress, which stay on the device. They are ndarrays
+        # because qd.graph.do_while requires the same physical ndarray on every call.
+        self.solve_counter = qd.ndarray(qd.i32, shape=())
+        self.solve_n_iters = qd.ndarray(qd.i32, shape=())
 
         if self._has_boundary:
             # Boundary particles, sampled on the rigid geoms and moved with their link. They carry the static
@@ -713,8 +718,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         x_ij = self.particles_reordered[i, i_b].pos - self.particles_reordered[j, i_b].pos
         ret += self.materials[i_m].rest_volume * v_ij.dot(self.cubic_kernel_derivative(x_ij))
 
-    @qd.kernel
-    def _kernel_init_pressure_solve(self, is_divergence: qd.template()):
+    @qd.func
+    def _func_init_pressure_solve(self, is_divergence: qd.template()):
         inv_dt = 1.0 / self._substep_dt
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
@@ -779,13 +784,13 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         x_ij = self.particles_reordered[i, i_b].pos - self.particles_reordered[j, i_b].pos
         ret += self.materials[i_m].rest_volume * a_ij.dot(self.cubic_kernel_derivative(x_ij))
 
-    @qd.kernel
-    def _kernel_pressure_solve_iteration(self, is_divergence: qd.template()) -> float:
+    @qd.func
+    def _func_pressure_solve_iteration(self, is_divergence: qd.template()):
         """
-        Run one Jacobi iteration of the divergence or density solve and return the worst average error over envs.
+        Run one Jacobi iteration of the divergence or density solve and sum the error of every environment.
 
-        The error is the average density deviation (normalized by the rest density) for the density solve, and the
-        average normalized density change rate for the divergence solve.
+        The error is the density deviation (normalized by the rest density) for the density solve, and the normalized
+        density change rate for the divergence solve. Its sum over the particles lands in `envs_solver_error`.
         """
         # dt for the divergence solve, dt^2 for the density solve.
         dt_pow = self._substep_dt
@@ -843,14 +848,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
 
                 self.envs_solver_error[i_b] += error
 
-        max_avg_error = gs.qd_float(0.0)
-        for i_b in range(self._B):
-            n_active = qd.max(self.envs_n_active[i_b], 1)
-            qd.atomic_max(max_avg_error, self.envs_solver_error[i_b] / n_active)
-        return max_avg_error
-
-    @qd.kernel
-    def _kernel_apply_pressure_acc(self, is_divergence: qd.template()):
+    @qd.func
+    def _func_apply_pressure_acc(self, is_divergence: qd.template()):
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
                 # The boundary reacts to the converged pressure alone, which the iterations only estimate.
@@ -859,12 +858,62 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                     self._substep_dt * self.particles_reordered[i_p, i_b].pressure_acc
                 )
 
+    @qd.kernel(graph=True)
+    def _kernel_pressure_solve(
+        self,
+        counter: qd.types.ndarray(qd.i32, ndim=0),
+        n_iters: qd.types.ndarray(qd.i32, ndim=0),
+        is_divergence: qd.template(),
+        n_iters_min: int,
+        n_iters_max: int,
+        max_error: float,
+    ):
+        """
+        Run the divergence or density solve until it converges, captured as one graph.
+
+        The iterations stop once the average error of every environment is within `max_error`, between `n_iters_min`
+        and `n_iters_max` iterations. The convergence test runs on the device, so the host never waits for it where the
+        device supports graph loops. `n_iters` receives the number of iterations.
+        """
+        self._func_init_pressure_solve(is_divergence)
+        for _ in range(1):
+            counter[()] = 1
+            n_iters[()] = 0
+
+        while qd.graph.do_while(counter):
+            self._func_pressure_solve_iteration(is_divergence)
+            for _ in range(1):
+                n_iters[()] = n_iters[()] + 1
+                max_avg_error = gs.qd_float(0.0)
+                for i_b in range(self._B):
+                    n_active = qd.max(self.envs_n_active[i_b], 1)
+                    max_avg_error = qd.max(max_avg_error, self.envs_solver_error[i_b] / n_active)
+                if (max_avg_error <= max_error and n_iters[()] >= n_iters_min) or n_iters[()] >= n_iters_max:
+                    counter[()] = 0
+
+        self._func_apply_pressure_acc(is_divergence)
+
+    @qd.kernel
+    def _kernel_begin_pressure_solve(self, is_divergence: qd.template()):
+        """Run _func_init_pressure_solve on its own, outside the graph that captures it."""
+        self._func_init_pressure_solve(is_divergence)
+
+    @qd.kernel
+    def _kernel_iterate_pressure_solve(self, is_divergence: qd.template()):
+        """Run _func_pressure_solve_iteration on its own, outside the graph that captures it."""
+        self._func_pressure_solve_iteration(is_divergence)
+
+    @qd.kernel
+    def _kernel_end_pressure_solve(self, is_divergence: qd.template()):
+        """Run _func_apply_pressure_acc on its own, outside the graph that captures it."""
+        self._func_apply_pressure_acc(is_divergence)
+
     def _pressure_solve(self, is_divergence):
         """
         Run the divergence solve or the density solve and apply the resulting pressure accelerations to velocities.
 
         Iterations continue until the average error of every environment drops below the tolerance, within the
-        min / max iteration bounds.
+        min / max iteration bounds, or for the max iteration count when the iteration count is fixed.
         """
         if is_divergence:
             n_iters_min, n_iters_max = self._df_min_div_iters, self._df_max_div_iters
@@ -874,21 +923,26 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             n_iters_min, n_iters_max = self._df_min_den_iters, self._df_max_den_iters
             max_error = self._df_max_error_den
 
-        self._kernel_init_pressure_solve(is_divergence)
-
-        n_iters, avg_error, is_converged = 0, 0.0, False
-        while (not is_converged or n_iters < n_iters_min) and n_iters < n_iters_max:
-            avg_error = self._kernel_pressure_solve_iteration(is_divergence)
-            is_converged = avg_error <= max_error
-            n_iters += 1
-
-        gs.logger.debug(
-            f"DFSPH {'divergence' if is_divergence else 'density'} solve: {n_iters} iterations, avg error {avg_error:.4g}"
-        )
-
-        self._kernel_apply_pressure_acc(is_divergence)
+        if self._fixed_solver_iterations:
+            # A graph loop falls back to the host on devices without support for it, which then waits for the device at
+            # every iteration to read the loop condition. Launching a known number of kernels never waits.
+            self._kernel_begin_pressure_solve(is_divergence)
+            for _ in range(n_iters_max):
+                self._kernel_iterate_pressure_solve(is_divergence)
+            self._kernel_end_pressure_solve(is_divergence)
+        else:
+            self._kernel_pressure_solve(
+                self.solve_counter, self.solve_n_iters, is_divergence, n_iters_min, n_iters_max, max_error
+            )
 
         if self._record_solver_stats:
+            n_iters = n_iters_max if self._fixed_solver_iterations else int(qd_to_numpy(self.solve_n_iters))
+            envs_avg_error = qd_to_numpy(self.envs_solver_error) / np.maximum(qd_to_numpy(self.envs_n_active), 1)
+            avg_error = envs_avg_error.max()
+            gs.logger.debug(
+                f"DFSPH {'divergence' if is_divergence else 'density'} solve: {n_iters} iterations, "
+                f"avg error {avg_error:.4g}"
+            )
             solve_stats = self._solver_stats.divergence if is_divergence else self._solver_stats.density
             solve_stats.n_iters += n_iters
             # The divergence error is a rate, which the substep brings back to the unit of its tolerance.
@@ -1266,6 +1320,14 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         if not self._record_solver_stats:
             gs.raise_exception("Solver statistics require the SPH option `record_solver_stats=True`.")
         return self._solver_stats
+
+    @property
+    def has_fixed_solver_iterations(self):
+        """
+        Whether every iterative solve runs for its maximum number of iterations (see the SPH option
+        `fixed_solver_iterations`).
+        """
+        return self._fixed_solver_iterations
 
     @property
     def is_recording_stats(self):
