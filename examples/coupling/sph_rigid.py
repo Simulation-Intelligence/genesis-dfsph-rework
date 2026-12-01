@@ -13,13 +13,13 @@ def main():
 
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            dt=1e-2,
-            substeps=10,
+            dt=3e-3,
+            substeps=1,
         ),
         sph_options=gs.options.SPHOptions(
-            use_legacy_solver=True,
             lower_bound=(0.0, -1.0, 0.0),
             upper_bound=(1.0, 1.0, 2.4),
+            particle_size=0.05,
         ),
         vis_options=gs.options.VisOptions(
             visualize_sph_boundary=True,
