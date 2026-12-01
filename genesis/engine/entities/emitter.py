@@ -27,6 +27,8 @@ class Emitter(RBC):
         self._max_particles = max_particles
 
         self._acc_droplet_len = 0.0  # accumulated droplet length to be emitted
+        # Layers of the inflow of `emit_stream`: [first particle, number of particles, distance from the nozzle].
+        self._inflow_layers = []
 
         gs.logger.info(
             f"Creating ~<{self.__repr_name__()}>~. id: ~~~<{self._uid}>~~~, max_particles: ~<{max_particles}>~."
@@ -184,6 +186,122 @@ class Emitter(RBC):
 
         else:
             gs.logger.debug("Droplet length is too short for current step. Skipping to next step.")
+
+    def emit_stream(self, diameter, pos, direction=(0, 0, -1), speed=1.0, spacing=None, inflow_length=None):
+        """
+        Emit a steady round stream of an exact volumetric flow rate, to be called once per simulation step.
+
+        The stream leaves the nozzle as flat layers of particles on a fixed lattice. A new layer is released each time
+        the stream has advanced by the thickness that one layer stands for, at the position the stream front has
+        reached, so that the layers are evenly spaced whatever the timestep. The thickness of a layer is such that the
+        particles carry exactly the volume of the cylinder they replace: over time the emitted volume is
+        `pi / 4 * diameter**2 * speed` per second, with every particle counting for the rest volume of the solver.
+        Unlike `emit`, particles are never recycled.
+
+        Parameters
+        ----------
+        diameter : float
+            Diameter of the stream at the nozzle.
+        pos : array_like, shape (3,)
+            Center of the nozzle.
+        direction : array_like, shape (3,)
+            Direction of the stream.
+        speed : float
+            Speed of the stream at the nozzle.
+        spacing : float, optional
+            Spacing of the particles within a layer. Defaults to the spacing at which the particles are at their rest
+            density, i.e. the cubic root of the rest volume of a particle for an SPH fluid, and the particle size
+            otherwise.
+        inflow_length : float, optional
+            Length of the inflow below the nozzle, over which the particles keep the speed of the nozzle whatever the
+            forces on them (SPH fluids with the default solver only). The stream hangs from it as it does from a real
+            nozzle: without it nothing holds the top of the stream, which then falls freely and breaks apart however
+            viscous the fluid. Zero disables it. Defaults to four times the spacing for SPH fluids. Call
+            `release_inflow` when the stream stops.
+
+        Returns
+        -------
+        n_emitted : int
+            Number of particles emitted by this call.
+        """
+        assert self._entity is not None
+
+        direction = np.asarray(direction, dtype=gs.np_float)
+        if np.linalg.norm(direction) < gs.EPS:
+            gs.raise_exception("Zero-length direction.")
+        direction = gu.normalize(direction)
+        pos = np.asarray(pos, dtype=gs.np_float)
+
+        particle_volume = getattr(self._solver, "particle_volume", self._entity.particle_size**3)
+        if spacing is None:
+            spacing = particle_volume ** (1.0 / 3.0)
+
+        # Lattice of one layer: a square grid centered on the axis, cut to the disc of the stream.
+        n_half = int(np.ceil(0.5 * diameter / spacing)) + 1
+        ticks = spacing * (np.arange(-n_half, n_half + 1))
+        grid = np.stack(np.meshgrid(ticks, ticks, indexing="ij"), axis=-1).reshape((-1, 2))
+        # Among the lattices centered on a particle or on a cell, keep the one whose disc is closest to its area.
+        layers = []
+        for offset in (0.0, 0.5 * spacing):
+            layer = grid + offset
+            layer = layer[np.linalg.norm(layer, axis=1) <= 0.5 * diameter]
+            layers.append(layer)
+        area = 0.25 * np.pi * diameter**2
+        layer = min(layers, key=lambda layer: abs(len(layer) * spacing**2 - area) if len(layer) else np.inf)
+        if len(layer) == 0:
+            gs.raise_exception("The stream is thinner than a particle.")
+        # Thickness of the slice of the stream that one layer holds the volume of.
+        layer_thickness = len(layer) * particle_volume / area
+
+        step_length = speed * self._solver.substep_dt * self._sim.substeps
+        if inflow_length is None:
+            inflow_length = 4.0 * spacing if hasattr(self._entity, "set_particles_kinematic") else 0.0
+        # The layers of the inflow advanced at nozzle speed over the last step.
+        for inflow_layer in self._inflow_layers:
+            inflow_layer[2] += step_length
+        self.release_inflow(inflow_length)
+
+        self._acc_droplet_len += step_length
+        n_emitted = 0
+        R = gu.z_up_to_R(direction)
+        while self._acc_droplet_len >= layer_thickness:
+            self._acc_droplet_len -= layer_thickness
+            n_particles = len(layer)
+            if self._next_particle + n_particles > self._entity.n_particles:
+                gs.raise_exception(
+                    f"The emitter ran out of particles ({self._entity.n_particles}). Please increase `max_particles`."
+                )
+            # The layer left the nozzle while the stream advanced by the length accumulated since.
+            positions = np.concatenate(
+                [layer, np.full((n_particles, 1), self._acc_droplet_len)], axis=1, dtype=gs.np_float
+            )
+            positions = gu.transform_by_trans_R(positions, pos, R)
+            if not self._solver.boundary.is_inside(positions):
+                gs.raise_exception("Emitted particles are outside the boundary.")
+
+            particles_idx = torch.arange(
+                self._next_particle, self._next_particle + n_particles, dtype=gs.tc_int, device=gs.device
+            )
+            self._entity.set_particles_pos(positions, particles_idx)
+            self._entity.set_particles_vel(speed * direction, particles_idx)
+            self._entity.set_particles_active(gs.ACTIVE, particles_idx)
+            if inflow_length > 0.0:
+                self._entity.set_particles_kinematic(True, particles_idx)
+                self._inflow_layers.append([self._next_particle, n_particles, self._acc_droplet_len])
+            self._next_particle += n_particles
+            n_emitted += n_particles
+
+        return n_emitted
+
+    def release_inflow(self, inflow_length=0.0):
+        """
+        Hand the layers of the inflow of `emit_stream` that are further than `inflow_length` from the nozzle over to
+        the solver. Call it with no argument when the stream stops, or its last layers keep falling at nozzle speed.
+        """
+        while self._inflow_layers and self._inflow_layers[0][2] >= inflow_length:
+            start, n_particles, _ = self._inflow_layers.pop(0)
+            particles_idx = torch.arange(start, start + n_particles, dtype=gs.tc_int, device=gs.device)
+            self._entity.set_particles_kinematic(False, particles_idx)
 
     def emit_omni(self, source_radius=0.1, pos=(0.5, 0.5, 1.0), speed=1.0, particle_size=None):
         """

@@ -84,6 +84,14 @@ class NonPressureForce(RBC):
         """
         pass
 
+    def prepare(self):
+        """
+        Compute what the force needs from the state at the start of the substep, before any acceleration is added.
+
+        The densities and the neighbors of the particles are up to date when it runs.
+        """
+        pass
+
     def solve(self):
         """
         Run the solve of the force, between the accumulation of the accelerations and their integration.

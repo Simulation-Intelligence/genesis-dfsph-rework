@@ -72,7 +72,7 @@ class ImplicitViscosity(Viscosity):
     @property
     def particle_fields(self):
         # Velocity change of the previous solve, which the next solve starts from.
-        return dict(viscosity_vel_diff=gs.qd_vec3)
+        return dict(viscosity_vel_diff=gs.qd_vec3, **super().particle_fields)
 
     @qd.func
     def _task_compute_diag(self, i, j, ret: qd.template(), i_b):
@@ -103,6 +103,10 @@ class ImplicitViscosity(Viscosity):
         self.cg_Ap[i, i_b] = self._solver.materials[i_m].mass * (
             self.diag[i, i_b] @ self.cg_p[i, i_b] + self._solver.substep_dt * off_diag
         )
+        # The velocity of a kinematic particle is known. Its residual and its search direction stay null, which takes
+        # it out of the system while its neighbors still see its velocity through the initial residual.
+        if self._solver.particles_reordered[i, i_b].kinematic:
+            self.cg_Ap[i, i_b] = qd.Vector.zero(gs.qd_float, 3)
 
     @qd.func
     def _func_init_solve(self):
@@ -129,6 +133,8 @@ class ImplicitViscosity(Viscosity):
                 # The solve starts from the velocity change of the previous substep. It goes through the search
                 # direction first, so that the image of the initial guess comes from the same function as the others.
                 self.cg_x[i_p, i_b] = vel + self._solver.particles_reordered[i_p, i_b].viscosity_vel_diff
+                if self._solver.particles_reordered[i_p, i_b].kinematic:
+                    self.cg_x[i_p, i_b] = vel
                 self.cg_p[i_p, i_b] = self.cg_x[i_p, i_b]
 
         for i_p, i_b in qd.ndrange(self.cg_x.shape[0], self.cg_x.shape[1]):
@@ -141,6 +147,8 @@ class ImplicitViscosity(Viscosity):
                 mass = self._solver.materials[i_m].mass
                 rhs = mass * self.rhs[i_p, i_b]
                 r = rhs - self.cg_Ap[i_p, i_b]
+                if self._solver.particles_reordered[i_p, i_b].kinematic:
+                    r = qd.Vector.zero(gs.qd_float, 3)
                 z = self.diag_inv[i_p, i_b] @ r / mass
                 self.cg_r[i_p, i_b] = r
                 self.cg_p[i_p, i_b] = z

@@ -104,6 +104,9 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             material=gs.qd_int,  # material index
             reordered_idx=gs.qd_int,  # TODO: see above.
             active=gs.qd_bool,
+            # A kinematic particle keeps its velocity whatever the forces on it, while the others feel it as any
+            # other particle. The inflow of an emitter is made of them, which is what the stream hangs from.
+            kinematic=gs.qd_bool,
             # Members that the non-pressure forces add, see `NonPressureForce.particle_fields`.
             **non_pressure_fields,
             # --- DFSPH fields ---
@@ -132,6 +135,9 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             rest_density=gs.qd_float,  # mass / rest_volume
             viscosity=gs.qd_float,
             boundary_viscosity=gs.qd_float,
+            yield_stress=gs.qd_float,
+            flow_index=gs.qd_float,
+            viscosity_max=gs.qd_float,
             surface_tension=gs.qd_float,
             vorticity=gs.qd_float,
             angular_viscosity=gs.qd_float,
@@ -268,13 +274,38 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                                     f"{self._max_n_boundary_particles}. Please tighten the SPH domain "
                                     "(`lower_bound` / `upper_bound`) around the fluid, or shrink the geom."
                                 )
-                            # Furthest point sampling only spaces the samples evenly given enough candidates. Holes
-                            # in the sampling lower the boundary density locally, and fluid leaks through them.
-                            pos_local, normals_local = sample_mesh_point_cloud(
-                                verts, faces, n_points, n_candidates=16 * n_points, seed=0, return_normals=True
-                            )
                             if geom.type == gs.GEOM_TYPE.PLANE:
-                                normals_local = surface_normal
+                                # A plane takes the regular triangular lattice itself, which is exact and costs
+                                # nothing, where furthest point sampling takes minutes on a finely sampled plane.
+                                normals_local = surface_normal / np.linalg.norm(surface_normal)
+                                tangent = np.cross(normals_local, [1.0, 0.0, 0.0])
+                                if np.linalg.norm(tangent) < 0.1:
+                                    tangent = np.cross(normals_local, [0.0, 1.0, 0.0])
+                                tangent /= np.linalg.norm(tangent)
+                                bitangent = np.cross(normals_local, tangent)
+                                center = verts.mean(axis=0)
+                                radius = np.linalg.norm(verts - center, axis=1).max()
+                                row_spacing = 0.5 * math.sqrt(3.0) * self._boundary_spacing
+                                n_cols = math.ceil(radius / self._boundary_spacing) + 1
+                                n_rows = math.ceil(radius / row_spacing) + 1
+                                cols, rows = np.meshgrid(
+                                    np.arange(-n_cols, n_cols + 1), np.arange(-n_rows, n_rows + 1), indexing="ij"
+                                )
+                                lattice_u = (cols + 0.5 * (rows % 2)) * self._boundary_spacing
+                                lattice_v = rows * row_spacing
+                                pos_local = (
+                                    center + lattice_u.reshape((-1, 1)) * tangent + lattice_v.reshape((-1, 1)) * bitangent
+                                )
+                                # The cut polygon is the part of the plane within the boundary area.
+                                pos_world = gu.transform_by_trans_quat(pos_local, link_pos, link_quat)
+                                is_inside = np.all((pos_world >= area_lower) & (pos_world <= area_upper), axis=1)
+                                pos_local = pos_local[is_inside].astype(gs.np_float)
+                            else:
+                                # Furthest point sampling only spaces the samples evenly given enough candidates.
+                                # Holes in the sampling lower the boundary density locally, and fluid leaks through.
+                                pos_local, normals_local = sample_mesh_point_cloud(
+                                    verts, faces, n_points, n_candidates=16 * n_points, seed=0, return_normals=True
+                                )
                             pos_local = pos_local - self._boundary_offset * normals_local
 
                             # A fixed link never moves, so the samples outside the boundary area can be dropped.
@@ -304,7 +335,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             # added whenever a material asks for them. They come first, in a fixed order.
             materials = [entity.material for entity in self.entities]
             if not any(isinstance(force, Viscosity) for force in self._non_pressure_forces):
-                if any(material.viscosity > 0.0 or material.boundary_viscosity > 0.0 for material in materials):
+                if any(material.viscosity_bound > 0.0 or material.boundary_viscosity > 0.0 for material in materials):
                     # The explicit integration is the cheapest one, and it blows up above its stable timestep.
                     stable_dt = ExplicitViscosity.compute_stable_dt(self)
                     if self.substep_dt > stable_dt:
@@ -520,7 +551,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         """
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
-                self.particles_reordered[i_p, i_b].vel += self._substep_dt * self.particles_reordered[i_p, i_b].acc
+                if not self.particles_reordered[i_p, i_b].kinematic:
+                    self.particles_reordered[i_p, i_b].vel += self._substep_dt * self.particles_reordered[i_p, i_b].acc
                 for i_f in qd.static(range(len(self._non_pressure_forces))):
                     self._non_pressure_forces[i_f].func_integrate(i_p, i_b)
 
@@ -763,6 +795,9 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             if qd.abs(ret.p_rho2_i) > self._df_eps:
                 self.func_for_all_boundary_neighbors(i_p, ret, self._task_compute_boundary_pressure_acc, i_b)
 
+        # The pressure cannot move a kinematic particle, which the solve has to know to converge around it.
+        if self.particles_reordered[i_p, i_b].kinematic:
+            ret.acc = qd.Vector.zero(gs.qd_float, 3)
         self.particles_reordered[i_p, i_b].pressure_acc = ret.acc
 
     @qd.func
@@ -1095,6 +1130,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 self._solver_stats.time_density += self._lap_stats_time()
             if not self._df_skip_div:
                 self._pressure_solve(is_divergence=True)
+            for force in self._non_pressure_forces:
+                force.prepare()
             self._kernel_compute_non_pressure_forces(f, self._sim.cur_t)
             for force in self._non_pressure_forces:
                 force.solve()
@@ -1216,6 +1253,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 self.particles[i_p, i_b].pos[i] = pos[i_p_, i]
             self.particles[i_p, i_b].vel = qd.Vector.zero(gs.qd_float, 3)
             self.particles[i_p, i_b].material = material_idx
+            self.particles[i_p, i_b].kinematic = False
             self.particles[i_p, i_b].pressure_density2_norm_p = 0.0
             self.particles[i_p, i_b].pressure_density2_norm_d = 0.0
 
@@ -1224,6 +1262,9 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self.materials[material_idx].rest_density = material.rest_density
         self.materials[material_idx].viscosity = material.viscosity
         self.materials[material_idx].boundary_viscosity = material.boundary_viscosity
+        self.materials[material_idx].yield_stress = material.yield_stress
+        self.materials[material_idx].flow_index = material.flow_index
+        self.materials[material_idx].viscosity_max = material.viscosity_max
         self.materials[material_idx].surface_tension = material.surface_tension
         self.materials[material_idx].vorticity = material.vorticity
         self.materials[material_idx].angular_viscosity = material.angular_viscosity
@@ -1299,6 +1340,18 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             i_p = particles_idx[i_b_, i_p_]
             i_b = envs_idx[i_b_]
             self.particles[i_p, i_b].active = actives[i_b_, i_p_]
+
+    @qd.kernel
+    def _kernel_set_particles_kinematic(
+        self,
+        particles_idx: qd.types.ndarray(),
+        envs_idx: qd.types.ndarray(),
+        kinematics: qd.types.ndarray(),  # shape [B, n_particles]
+    ):
+        for i_p_, i_b_ in qd.ndrange(particles_idx.shape[1], envs_idx.shape[0]):
+            i_p = particles_idx[i_b_, i_p_]
+            i_b = envs_idx[i_b_]
+            self.particles[i_p, i_b].kinematic = kinematics[i_b_, i_p_]
 
     @qd.kernel
     def _kernel_get_particles_active(

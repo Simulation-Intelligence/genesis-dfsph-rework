@@ -332,8 +332,11 @@ SPHMaterialInfo = qd.types.struct(
     stiffness=qd.f32,
     exponent=qd.f32,
     viscosity=qd.f32,
-    # The boundary viscosity only applies to the default SPH solver.
+    # The boundary viscosity and the non-Newtonian parameters only apply to the default SPH solver.
     boundary_viscosity=qd.f32,
+    yield_stress=qd.f32,
+    flow_index=qd.f32,
+    viscosity_max=qd.f32,
     surface_tension=qd.f32,
     # Micro-rotation only applies to the default SPH solver.
     vorticity=qd.f32,

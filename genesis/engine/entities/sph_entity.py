@@ -80,6 +80,9 @@ class SPHEntity(ParticleEntity):
                 exponent=self._material.exponent,
                 viscosity=self._material.viscosity,
                 boundary_viscosity=self._material.boundary_viscosity,
+                yield_stress=self._material.yield_stress,
+                flow_index=self._material.flow_index,
+                viscosity_max=self._material.viscosity_max,
                 surface_tension=self._material.surface_tension,
                 vorticity=self._material.vorticity,
                 angular_viscosity=self._material.angular_viscosity,
@@ -190,6 +193,22 @@ class SPHEntity(ParticleEntity):
         particles_idx = particles_idx_local + self._particle_start
         actives = self._sanitize_particles_tensor(actives, gs.tc_bool, particles_idx, envs_idx)
         self.solver._kernel_set_particles_active(particles_idx, envs_idx, actives)
+
+    @gs.assert_built
+    def set_particles_kinematic(self, kinematics, particles_idx_local=None, envs_idx=None):
+        """
+        Set which particles are kinematic, i.e. keep the velocity they were given whatever the forces on them.
+
+        The other particles interact with a kinematic particle as with any other. Only the default SPH solver
+        supports it.
+        """
+        if not hasattr(self.solver, "_kernel_set_particles_kinematic"):
+            gs.raise_exception("Kinematic particles require the default SPH solver (`use_legacy_solver=False`).")
+        envs_idx = self._scene._sanitize_envs_idx(envs_idx)
+        particles_idx_local = self._sanitize_particles_idx_local(particles_idx_local, envs_idx)
+        particles_idx = particles_idx_local + self._particle_start
+        kinematics = self._sanitize_particles_tensor(kinematics, gs.tc_bool, particles_idx, envs_idx)
+        self.solver._kernel_set_particles_kinematic(particles_idx, envs_idx, kinematics)
 
     def get_particles_active(self, envs_idx=None):
         envs_idx = self._scene._sanitize_envs_idx(envs_idx)
