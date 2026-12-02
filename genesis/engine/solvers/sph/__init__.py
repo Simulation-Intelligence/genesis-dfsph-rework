@@ -1,3 +1,4 @@
+from .cohesion import Cohesion
 from .explicit_viscosity import ExplicitViscosity
 from .implicit_viscosity import ImplicitViscosity
 from .micropolar import Micropolar

@@ -2552,8 +2552,20 @@ class SpatialHasher:
             ret          : Template for the return value of the task.
             task         : Template for the task, called as task(i_p, j_p, ret, i_b) with j_p a hashed element.
         """
+        self.for_all_neighbors_of_pos_in_cells(i_p, pos_i, i_skip, pos, task_range, ret, task, i_b, n_cells=1)
+
+    @qd.func
+    def for_all_neighbors_of_pos_in_cells(
+        self, i_p, pos_i, i_skip, pos, task_range, ret: qd.template(), task: qd.template(), i_b, n_cells: qd.template()
+    ):
+        """
+        Iterates over all hashed elements within task_range of a query position, visiting n_cells cells on each side.
+
+        The cells visited must cover task_range, which takes n_cells of at least task_range / cell_size. See
+        `for_all_neighbors_of_pos` for the other parameters.
+        """
         base = self.pos_to_grid(pos_i)
-        for offset in qd.grouped(qd.ndrange((-1, 2), (-1, 2), (-1, 2))):
+        for offset in qd.grouped(qd.ndrange((-n_cells, n_cells + 1), (-n_cells, n_cells + 1), (-n_cells, n_cells + 1))):
             slot_idx = self.grid_to_slot(base + offset)
             for j_p in range(
                 self.slot_start[slot_idx, i_b], self.slot_size[slot_idx, i_b] + self.slot_start[slot_idx, i_b]

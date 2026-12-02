@@ -67,6 +67,9 @@ class SPHEntity(ParticleEntity):
                 )
 
     def _add_particles_to_solver(self):
+        surface_tension = self._material.surface_tension
+        if surface_tension is None:
+            surface_tension = 0.01 if self._solver._options.use_legacy_solver else 0.0
         self._solver._kernel_add_particles(
             self._sim.cur_substep_local,
             self.active,
@@ -83,7 +86,10 @@ class SPHEntity(ParticleEntity):
                 yield_stress=self._material.yield_stress,
                 flow_index=self._material.flow_index,
                 viscosity_max=self._material.viscosity_max,
-                surface_tension=self._material.surface_tension,
+                surface_tension=surface_tension,
+                cohesion=self._material.cohesion,
+                boundary_tension=self._material.boundary_tension,
+                boundary_friction=self._material.boundary_friction,
                 vorticity=self._material.vorticity,
                 angular_viscosity=self._material.angular_viscosity,
                 microinertia=self._material.microinertia,

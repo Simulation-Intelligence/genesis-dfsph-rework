@@ -51,6 +51,15 @@ class Rigid(Kinematic["RigidEntity"]):
         Softness of coupling interaction. Must be non-negative. Default is 0.002.
     coup_restitution : float, optional
         Restitution coefficient in collision coupling. Should be between 0 and 1. Default is 0.0.
+    coup_vapor_tension : float, optional
+        Energy per unit area of the dry surface of the geoms (N/m), which only applies to SPH liquids with a surface
+        tension. Together with `coup_liquid_tension`, it sets the contact angle of a liquid of surface tension g on
+        the geoms: its cosine is `(coup_vapor_tension - coup_liquid_tension - boundary_tension) / g`. Higher values
+        make liquids spread, up to a film that wets the whole surface once the cosine exceeds 1. Default is 0.0.
+    coup_liquid_tension : float, optional
+        Energy per unit area of the surface of the geoms covered by an SPH liquid (N/m). Higher values make liquids
+        bead up, up to drops that barely touch the surface once the cosine of the contact angle (see
+        `coup_vapor_tension`) falls below -1. With both at zero, the contact angle is 90 degrees. Default is 0.0.
     sdf_cell_size : float, optional
         Cell size in SDF grid in meters. Defines grid resolution. Default is 0.005.
     sdf_min_res : int, optional
@@ -98,6 +107,8 @@ class Rigid(Kinematic["RigidEntity"]):
     coup_friction: NonNegativeFloat = 0.1
     coup_softness: NonNegativeFloat = 0.002
     coup_restitution: Annotated[ValidFloat, Field(ge=0.0, le=1.0)] = 0.0
+    coup_vapor_tension: NonNegativeFloat = 0.0
+    coup_liquid_tension: NonNegativeFloat = 0.0
     sdf_cell_size: PositiveFloat = 0.005
     sdf_min_res: Annotated[StrictInt, Field(ge=16)] = 32
     sdf_max_res: Annotated[StrictInt, Field(ge=16)] = 128
