@@ -129,7 +129,15 @@ class ImplicitViscosity(Viscosity):
                 self.diag[i_p, i_b] = diag
                 self.diag_inv[i_p, i_b] = diag.inverse()
                 vel = self._solver.particles_reordered[i_p, i_b].vel
-                self.rhs[i_p, i_b] = vel - self._solver.substep_dt * ret.acc_rhs
+                # The solve starts from the velocities that the other forces of the substep lead to (gravity, surface
+                # tension), so that viscosity damps what they add within the substep. Solving from the velocities at
+                # the start of the substep instead leaves a stiff explicit force such as surface tension undamped
+                # until the next substep, however viscous the fluid.
+                self.rhs[i_p, i_b] = (
+                    vel
+                    + self._solver.substep_dt * self._solver.particles_reordered[i_p, i_b].acc
+                    - self._solver.substep_dt * ret.acc_rhs
+                )
                 # The solve starts from the velocity change of the previous substep. It goes through the search
                 # direction first, so that the image of the initial guess comes from the same function as the others.
                 self.cg_x[i_p, i_b] = vel + self._solver.particles_reordered[i_p, i_b].viscosity_vel_diff
@@ -213,7 +221,8 @@ class ImplicitViscosity(Viscosity):
             if self._solver.particles_reordered[i_p, i_b].active:
                 vel_diff = self.cg_x[i_p, i_b] - self._solver.particles_reordered[i_p, i_b].vel
                 self._solver.particles_reordered[i_p, i_b].viscosity_vel_diff = vel_diff
-                self._solver.particles_reordered[i_p, i_b].acc += vel_diff / self._solver.substep_dt
+                # The solved velocity already holds the accelerations accumulated so far, which it replaces.
+                self._solver.particles_reordered[i_p, i_b].acc = vel_diff / self._solver.substep_dt
 
                 if qd.static(self._has_boundary_viscosity and self._solver.has_movable_boundary):
                     # The links react to the viscous acceleration at the solved velocity.

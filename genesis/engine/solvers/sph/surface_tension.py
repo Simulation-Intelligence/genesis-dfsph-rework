@@ -31,10 +31,12 @@ class SurfaceTension(NonPressureForce):
     # Smoothing of the clamp that keeps the interface areas positive, which cancels the noise of the estimate inside
     # the fluid. Lower values let that noise pull particles together, higher values weaken the force at the surface.
     SMOOTHING = 0.05
-    # Factor on the rest area of a flat interface over evenly spaced particles (see `build`). The outermost layer of
-    # the fluid packs denser than the bulk, which leaves less of its neighborhood empty and weakens the force. The
-    # factor restores the oscillation frequency of a free drop (Rayleigh), which only depends on the surface tension.
-    REST_AREA_SCALE = 3.0
+    # Factor on the rest area of a flat interface over evenly spaced particles (see `build`). At 1, a puddle rests at
+    # the thickness its surface tension and contact angle set, `2 * sqrt(gamma / (rho * g)) * sin(angle / 2)`. The
+    # outermost layer of the fluid packs denser than the bulk, which leaves less of its neighborhood empty, and a
+    # free drop then oscillates about 20% slower than its surface tension makes it (Rayleigh). A higher factor
+    # speeds the drop up, but a puddle then rests as thick as with that many times the surface tension.
+    REST_AREA_SCALE = 1.0
 
     @staticmethod
     def compute_stable_dt(solver):
