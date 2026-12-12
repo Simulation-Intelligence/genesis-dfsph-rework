@@ -819,10 +819,8 @@ def test_segmentation_map(segmentation_level, particle_mode, renderer_type, rend
             rigid_sph=False,
             rigid_pbd=False,
             rigid_fem=False,
-            mpm_sph=False,
             mpm_pbd=False,
             fem_mpm=False,
-            fem_sph=False,
         ),
         vis_options=gs.options.VisOptions(
             segmentation_level=segmentation_level,

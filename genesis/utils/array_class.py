@@ -328,21 +328,15 @@ class ErrorCode(IntEnum):
 # the struct type is fixed at import, before the precision of Genesis is selected.
 SPHMaterialInfo = qd.types.struct(
     rest_density=qd.f32,
-    # The stiffness and exponent of the equation of state only apply to the legacy 'WCSPH' pressure solver.
-    stiffness=qd.f32,
-    exponent=qd.f32,
     viscosity=qd.f32,
-    # The boundary viscosity and the non-Newtonian parameters only apply to the default SPH solver.
     boundary_viscosity=qd.f32,
     yield_stress=qd.f32,
     flow_index=qd.f32,
     viscosity_max=qd.f32,
     surface_tension=qd.f32,
-    # The cohesion, the boundary tension and the boundary friction only apply to the default SPH solver.
     cohesion=qd.f32,
     boundary_tension=qd.f32,
     boundary_friction=qd.f32,
-    # Micro-rotation only applies to the default SPH solver.
     vorticity=qd.f32,
     angular_viscosity=qd.f32,
     microinertia=qd.f32,

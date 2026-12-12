@@ -35,26 +35,16 @@ class LegacyCoupler(RBC):
         self.tool_solver = self.sim.tool_solver
         self.rigid_solver = self.sim.rigid_solver
         self.mpm_solver = self.sim.mpm_solver
-        self.sph_solver = self.sim.sph_solver
         self.pbd_solver = self.sim.pbd_solver
         self.fem_solver = self.sim.fem_solver
         self.sf_solver = self.sim.sf_solver
 
     def build(self) -> None:
         self._rigid_mpm = self.rigid_solver.is_active and self.mpm_solver.is_active and self.options.rigid_mpm
-        # The default SPH solver couples with rigid geoms through boundary particles of its own.
-        self._rigid_sph = (
-            self.rigid_solver.is_active
-            and self.sph_solver.is_active
-            and self.options.rigid_sph
-            and self.sph_solver._options.use_legacy_solver
-        )
         self._rigid_pbd = self.rigid_solver.is_active and self.pbd_solver.is_active and self.options.rigid_pbd
         self._rigid_fem = self.rigid_solver.is_active and self.fem_solver.is_active and self.options.rigid_fem
-        self._mpm_sph = self.mpm_solver.is_active and self.sph_solver.is_active and self.options.mpm_sph
         self._mpm_pbd = self.mpm_solver.is_active and self.pbd_solver.is_active and self.options.mpm_pbd
         self._fem_mpm = self.fem_solver.is_active and self.mpm_solver.is_active and self.options.fem_mpm
-        self._fem_sph = self.fem_solver.is_active and self.sph_solver.is_active and self.options.fem_sph
 
         if self._rigid_mpm and self.mpm_solver.enable_CPIC:
             # this field stores the geom index of the thin shell rigid object (if any) that separates particle and its surrounding grid cell
@@ -63,18 +53,6 @@ class LegacyCoupler(RBC):
                 3,
                 dtype=gs.qd_float,
                 shape=(self.mpm_solver.n_particles, self.rigid_solver.n_geoms_, self.mpm_solver._B),
-            )
-
-        if self._rigid_sph:
-            self.sph_rigid_normal = qd.Vector.field(
-                3,
-                dtype=gs.qd_float,
-                shape=(self.sph_solver.n_particles, self.rigid_solver.n_geoms_, self.sph_solver._B),
-            )
-            self.sph_rigid_normal_reordered = qd.Vector.field(
-                3,
-                dtype=gs.qd_float,
-                shape=(self.sph_solver.n_particles, self.rigid_solver.n_geoms_, self.sph_solver._B),
             )
 
         if self._rigid_pbd:
@@ -90,15 +68,8 @@ class LegacyCoupler(RBC):
             self.particle_attach_info.link_idx.fill(-1)
             self.particle_attach_info.local_pos.fill(0.0)
 
-        if self._mpm_sph:
-            self.mpm_sph_stencil_size = int(np.floor(self.mpm_solver.dx / self.sph_solver.hash_grid_cell_size) + 2)
-
         if self._mpm_pbd:
             self.mpm_pbd_stencil_size = int(np.floor(self.mpm_solver.dx / self.pbd_solver.hash_grid_cell_size) + 2)
-
-        ## DEBUG
-        self._dx = 1 / 1024
-        self._stencil_size = int(np.floor(self._dx / self.sph_solver.hash_grid_cell_size) + 2)
 
         self.reset(envs_idx=self.sim.scene._envs_idx)
 
@@ -109,21 +80,10 @@ class LegacyCoupler(RBC):
             else:
                 self._kernel_reset_mpm(envs_idx)
 
-        if self._rigid_sph:
-            if envs_idx is None:
-                self.sph_rigid_normal.fill(0)
-            else:
-                self._kernel_reset_sph(envs_idx)
-
     @qd.kernel
     def _kernel_reset_mpm(self, envs_idx: qd.types.ndarray()):
         for i_p, i_g, i_b_ in qd.ndrange(self.mpm_solver.n_particles, self.rigid_solver.n_geoms, envs_idx.shape[0]):
             self.mpm_rigid_normal[i_p, i_g, envs_idx[i_b_]] = 0.0
-
-    @qd.kernel
-    def _kernel_reset_sph(self, envs_idx: qd.types.ndarray()):
-        for i_p, i_g, i_b_ in qd.ndrange(self.sph_solver.n_particles, self.rigid_solver.n_geoms, envs_idx.shape[0]):
-            self.sph_rigid_normal[i_p, i_g, envs_idx[i_b_]] = 0.0
 
     @qd.func
     def _func_collide_with_rigid(
@@ -186,70 +146,6 @@ class LegacyCoupler(RBC):
             )
 
         return vel
-
-    @qd.func
-    def _func_collide_with_rigid_geom_robust(
-        self,
-        pos_world,
-        vel,
-        mass,
-        pressure,
-        normal_prev,
-        geom_idx,
-        batch_idx,
-        geoms_state: array_class.GeomsState,
-        geoms_info: array_class.GeomsInfo,
-        links_state: array_class.LinksState,
-        links_info: array_class.LinksInfo,
-        rigid_info: array_class.RigidInfo,
-        sdf_info: array_class.SDFInfo,
-        collider_static_config: qd.template(),
-    ):
-        """
-        Similar to _func_collide_with_rigid_geom, but additionally handles potential side flip due to penetration.
-        """
-        signed_dist = sdf.sdf_func_world(geom_idx, batch_idx, pos_world, geoms_state, geoms_info, sdf_info)
-        normal_rigid = sdf.sdf_func_normal_world(
-            geom_idx, batch_idx, pos_world, geoms_state, geoms_info, rigid_info, sdf_info, collider_static_config
-        )
-
-        # bigger coup_softness implies that the coupling influence extends further away from the object.
-        influence = qd.min(qd.exp(-signed_dist / max(1e-10, geoms_info.coup_softness[geom_idx])), 1)
-
-        # if normal_rigid.dot(normal_prev) < 0: # side flip due to penetration
-        #     influence = 1.0
-        #     normal_rigid = normal_prev
-        if influence > 0.1:
-            vel = self._func_collide_in_rigid_geom(
-                pos_world, vel, mass, normal_rigid, influence, geom_idx, batch_idx, geoms_info, links_state, rigid_info
-            )
-
-        # Static fluid pressure pushes on the geom even at rest, where the velocity-gated collision response above
-        # transfers nothing; this is what makes submerged geoms buoyant. Mirroring the particle pressure across the
-        # surface and integrating the symmetric pressure force over the truncated kernel support yields the factor
-        # 2 * sigma(signed_dist), with sigma the kernel plane integral (see cubic_kernel_plane_integral in
-        # sph_solver.py). Sigma integrates to 1/2 across the support band, so a covering particle layer transmits
-        # exactly p per unit area: Archimedes buoyancy with no tuning constant. Fixed links are exempt: they cannot
-        # respond to the force, and the reaction is a conservative stiff kick that keeps fluid resting on them
-        # ringing forever, pumped by the acoustic pressure fluctuations of the fluid.
-        link_idx = geoms_info.link_idx[geom_idx]
-        I_l = [link_idx, batch_idx] if qd.static(self.rigid_solver._options.batch_links_info) else link_idx
-        if signed_dist < self.sph_solver._support_radius and pressure > 0 and not links_info.is_fixed[I_l]:
-            pressure_force = (
-                -2.0
-                * pressure
-                * self.sph_solver._particle_volume
-                * self.sph_solver.cubic_kernel_plane_integral(signed_dist)
-                * normal_rigid
-            )
-            self.rigid_solver._func_apply_coupling_force(link_idx, batch_idx, pos_world, pressure_force, links_state)
-            vel = vel - pressure_force * (rigid_info.substep_dt[None] / mass)
-
-        # attraction force
-        # if 0.001 < signed_dist < 0.01:
-        #     vel = vel - normal_rigid * 0.1 * signed_dist
-
-        return vel, normal_rigid
 
     @qd.func
     def _func_collide_in_rigid_geom(
@@ -365,53 +261,6 @@ class LegacyCoupler(RBC):
                         sdf_info=sdf_info,
                         collider_static_config=collider_static_config,
                     )
-
-                #################### MPM <-> SPH ####################
-                if qd.static(self._mpm_sph):
-                    # using the lower corner of MPM cell to find the corresponding SPH base cell
-                    base = self.sph_solver.sh.pos_to_grid(pos - 0.5 * self.mpm_solver.dx)
-
-                    # ---------- SPH -> MPM ----------
-                    sph_vel = qd.Vector([0.0, 0.0, 0.0])
-                    colliding_particles = 0
-                    for offset in qd.grouped(
-                        qd.ndrange(self.mpm_sph_stencil_size, self.mpm_sph_stencil_size, self.mpm_sph_stencil_size)
-                    ):
-                        slot_idx = self.sph_solver.sh.grid_to_slot(base + offset)
-                        for i in range(
-                            self.sph_solver.sh.slot_start[slot_idx, i_b],
-                            self.sph_solver.sh.slot_start[slot_idx, i_b] + self.sph_solver.sh.slot_size[slot_idx, i_b],
-                        ):
-                            if (
-                                qd.abs(pos - self.sph_solver.particles_reordered.pos[i, i_b]).max()
-                                < self.mpm_solver.dx * 0.5
-                            ):
-                                sph_vel += self.sph_solver.particles_reordered.vel[i, i_b]
-                                colliding_particles += 1
-                    if colliding_particles > 0:
-                        vel_old = vel_mpm
-                        vel_mpm = sph_vel / colliding_particles
-
-                        # ---------- MPM -> SPH ----------
-                        delta_mv = mass_mpm * (vel_mpm - vel_old)
-
-                        for offset in qd.grouped(
-                            qd.ndrange(self.mpm_sph_stencil_size, self.mpm_sph_stencil_size, self.mpm_sph_stencil_size)
-                        ):
-                            slot_idx = self.sph_solver.sh.grid_to_slot(base + offset)
-                            for i in range(
-                                self.sph_solver.sh.slot_start[slot_idx, i_b],
-                                self.sph_solver.sh.slot_start[slot_idx, i_b]
-                                + self.sph_solver.sh.slot_size[slot_idx, i_b],
-                            ):
-                                if (
-                                    qd.abs(pos - self.sph_solver.particles_reordered.pos[i, i_b]).max()
-                                    < self.mpm_solver.dx * 0.5
-                                ):
-                                    self.sph_solver.particles_reordered[i, i_b].vel = (
-                                        self.sph_solver.particles_reordered[i, i_b].vel
-                                        - delta_mv / self.sph_solver.particles_info_reordered[i, i_b].mass
-                                    )
 
                 #################### MPM <-> PBD ####################
                 if qd.static(self._mpm_pbd):
@@ -598,58 +447,6 @@ class LegacyCoupler(RBC):
                             # self.fem_solver.elements_v[f + 1, iv].vel += delta_vel_fem_sv
                             self.fem_solver.elements_v[f + 1, iv, i_b].vel = new_vel_fem_sv
 
-                # FEM <-> SPH TODO: this doesn't work well
-                if qd.static(self._fem_sph):
-                    for j in qd.static(range(3)):
-                        iv = self.fem_solver.surface[i_s].tri2v[j]
-                        pos = self.fem_solver.elements_v[f, iv, i_b].pos
-                        vel_fem_sv = self.fem_solver.elements_v[f + 1, iv, i_b].vel
-                        mass_fem_sv = mass / 4.0
-
-                        dx = self.sph_solver.hash_grid_cell_size  # self._dx
-                        stencil_size = 2  # self._stencil_size
-
-                        base = self.sph_solver.sh.pos_to_grid(pos - 0.5 * dx)
-
-                        # ---------- SPH -> FEM ----------
-                        sph_vel = qd.Vector([0.0, 0.0, 0.0])
-                        colliding_particles = 0
-                        for offset in qd.grouped(qd.ndrange(stencil_size, stencil_size, stencil_size)):
-                            slot_idx = self.sph_solver.sh.grid_to_slot(base + offset)
-                            for k in range(
-                                self.sph_solver.sh.slot_start[slot_idx, i_b],
-                                self.sph_solver.sh.slot_start[slot_idx, i_b]
-                                + self.sph_solver.sh.slot_size[slot_idx, i_b],
-                            ):
-                                if qd.abs(pos - self.sph_solver.particles_reordered.pos[k, i_b]).max() < dx * 0.5:
-                                    sph_vel += self.sph_solver.particles_reordered.vel[k, i_b]
-                                    colliding_particles += 1
-
-                        if colliding_particles > 0:
-                            vel_old = vel_fem_sv
-                            vel_fem_sv_unprojected = sph_vel / colliding_particles
-                            vel_fem_sv = (
-                                vel_fem_sv_unprojected.dot(surface_normal) * surface_normal
-                            )  # exclude tangential velocity
-
-                            # ---------- FEM -> SPH ----------
-                            delta_mv = mass_fem_sv * (vel_fem_sv - vel_old)
-
-                            for offset in qd.grouped(qd.ndrange(stencil_size, stencil_size, stencil_size)):
-                                slot_idx = self.sph_solver.sh.grid_to_slot(base + offset)
-                                for k in range(
-                                    self.sph_solver.sh.slot_start[slot_idx, i_b],
-                                    self.sph_solver.sh.slot_start[slot_idx, i_b]
-                                    + self.sph_solver.sh.slot_size[slot_idx, i_b],
-                                ):
-                                    if qd.abs(pos - self.sph_solver.particles_reordered.pos[k, i_b]).max() < dx * 0.5:
-                                        self.sph_solver.particles_reordered[k, i_b].vel = (
-                                            self.sph_solver.particles_reordered[k, i_b].vel
-                                            - delta_mv / self.sph_solver.particles_info_reordered[k, i_b].mass
-                                        )
-
-                            self.fem_solver.elements_v[f + 1, iv, i_b].vel = vel_fem_sv
-
                 # boundary condition
                 for j in qd.static(range(3)):
                     iv = self.fem_solver.surface[i_s].tri2v[j]
@@ -664,42 +461,6 @@ class LegacyCoupler(RBC):
         self.fem_solver.floor_hydroelastic_detection(f)
 
     @qd.kernel
-    def sph_rigid(
-        self,
-        f: qd.i32,
-        geoms_state: array_class.GeomsState,
-        geoms_info: array_class.GeomsInfo,
-        links_state: array_class.LinksState,
-        links_info: array_class.LinksInfo,
-        rigid_info: array_class.RigidInfo,
-        sdf_info: array_class.SDFInfo,
-        collider_static_config: qd.template(),
-    ):
-        for i_p, i_b in qd.ndrange(self.sph_solver._n_particles, self.sph_solver._B):
-            if self.sph_solver.particles_ng_reordered[i_p, i_b].active:
-                for i_g in range(self.rigid_solver.n_geoms):
-                    if geoms_info.needs_coup[i_g]:
-                        (
-                            self.sph_solver.particles_reordered[i_p, i_b].vel,
-                            self.sph_rigid_normal_reordered[i_p, i_g, i_b],
-                        ) = self._func_collide_with_rigid_geom_robust(
-                            self.sph_solver.particles_reordered[i_p, i_b].pos,
-                            self.sph_solver.particles_reordered[i_p, i_b].vel,
-                            self.sph_solver.particles_info_reordered[i_p, i_b].mass,
-                            self.sph_solver.particles_reordered[i_p, i_b].p,
-                            self.sph_rigid_normal_reordered[i_p, i_g, i_b],
-                            i_g,
-                            i_b,
-                            geoms_state,
-                            geoms_info,
-                            links_state,
-                            links_info,
-                            rigid_info,
-                            sdf_info,
-                            collider_static_config,
-                        )
-
-    @qd.kernel
     def kernel_pbd_rigid_collide(
         self,
         geoms_state: array_class.GeomsState,
@@ -709,7 +470,7 @@ class LegacyCoupler(RBC):
         rigid_info: array_class.RigidInfo,
         collider_static_config: qd.template(),
     ):
-        for i_p, i_b in qd.ndrange(self.pbd_solver._n_particles, self.sph_solver._B):
+        for i_p, i_b in qd.ndrange(self.pbd_solver._n_particles, self.pbd_solver._B):
             if self.pbd_solver.particles_ng_reordered[i_p, i_b].active:
                 # NOTE: Couldn't figure out a good way to handle collision with non-free particle. Such collision is not phsically plausible anyway.
                 for i_g in range(self.rigid_solver.n_geoms):
@@ -896,19 +657,6 @@ class LegacyCoupler(RBC):
                 rigid_info=self.rigid_solver.rigid_info,
                 sdf_info=self.rigid_solver.collider.sdf.sdf_info,
                 collider_static_config=self.rigid_solver.collider.collider_config,
-            )
-
-        # SPH <-> Rigid
-        if self._rigid_sph:
-            self.sph_rigid(
-                f,
-                self.rigid_solver.dyn_state.geoms,
-                self.rigid_solver.dyn_info.geoms,
-                self.rigid_solver.dyn_state.links,
-                self.rigid_solver.dyn_info.links,
-                self.rigid_solver.rigid_info,
-                self.rigid_solver.collider.sdf.sdf_info,
-                self.rigid_solver.collider.collider_config,
             )
 
         # PBD <-> Rigid

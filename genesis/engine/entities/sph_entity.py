@@ -19,7 +19,7 @@ class SPHEntity(ParticleEntity):
     solver : Solver
         The solver handling the simulation logic.
     material : Material
-        Material properties (e.g., density, stiffness).
+        Material properties (e.g., density, viscosity).
     morph : Morph
         Morphological configuration.
     surface : Surface
@@ -67,9 +67,6 @@ class SPHEntity(ParticleEntity):
                 )
 
     def _add_particles_to_solver(self):
-        surface_tension = self._material.surface_tension
-        if surface_tension is None:
-            surface_tension = 0.01 if self._solver._options.use_legacy_solver else 0.0
         self._solver._kernel_add_particles(
             self._sim.cur_substep_local,
             self.active,
@@ -79,14 +76,12 @@ class SPHEntity(ParticleEntity):
             self._particles,
             array_class.SPHMaterialInfo(
                 rest_density=self._material.rest_density,
-                stiffness=self._material.stiffness,
-                exponent=self._material.exponent,
                 viscosity=self._material.viscosity,
                 boundary_viscosity=self._material.boundary_viscosity,
                 yield_stress=self._material.yield_stress,
                 flow_index=self._material.flow_index,
                 viscosity_max=self._material.viscosity_max,
-                surface_tension=surface_tension,
+                surface_tension=self._material.surface_tension,
                 cohesion=self._material.cohesion,
                 boundary_tension=self._material.boundary_tension,
                 boundary_friction=self._material.boundary_friction,
@@ -205,11 +200,8 @@ class SPHEntity(ParticleEntity):
         """
         Set which particles are kinematic, i.e. keep the velocity they were given whatever the forces on them.
 
-        The other particles interact with a kinematic particle as with any other. Only the default SPH solver
-        supports it.
+        The other particles interact with a kinematic particle as with any other.
         """
-        if not hasattr(self.solver, "_kernel_set_particles_kinematic"):
-            gs.raise_exception("Kinematic particles require the default SPH solver (`use_legacy_solver=False`).")
         envs_idx = self._scene._sanitize_envs_idx(envs_idx)
         particles_idx_local = self._sanitize_particles_idx_local(particles_idx_local, envs_idx)
         particles_idx = particles_idx_local + self._particle_start

@@ -100,24 +100,18 @@ class LegacyCouplerOptions(BaseCouplerOptions):
         Whether to enable coupling between rigid and PBD solvers. Defaults to True.
     rigid_fem : bool, optional
         Whether to enable coupling between rigid and FEM solvers. Defaults to True.
-    mpm_sph : bool, optional
-        Whether to enable coupling between MPM and SPH solvers. Defaults to True.
     mpm_pbd : bool, optional
         Whether to enable coupling between MPM and PBD solvers. Defaults to True.
     fem_mpm : bool, optional
         Whether to enable coupling between FEM and MPM solvers. Defaults to True.
-    fem_sph : bool, optional
-        Whether to enable coupling between FEM and SPH solvers. Defaults to True.
     """
 
     rigid_mpm: StrictBool = True
     rigid_sph: StrictBool = True
     rigid_pbd: StrictBool = True
     rigid_fem: StrictBool = True
-    mpm_sph: StrictBool = True
     mpm_pbd: StrictBool = True
     fem_mpm: StrictBool = True
-    fem_sph: StrictBool = True
 
 
 class SAPCouplerOptions(BaseCouplerOptions):
@@ -743,15 +737,6 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
         fill their rest volume, so this sets how densely the fluid packs relative to the spacing it is sampled at:
         higher values make freshly sampled fluid start compressed and expand, lower values make it start sparse and
         contract. The mass of a particle scales with it as well. Defaults to 0.75.
-    use_legacy_solver : bool, optional
-        Whether to use the legacy SPH solver. The legacy solver offers the weakly compressible 'WCSPH' pressure solver
-        and two-way coupling with rigid, MPM and FEM entities, but its 'DFSPH' pressure solver lets the fluid compress
-        noticeably. The default solver enforces incompressibility accurately, but it only offers 'DFSPH', and its
-        coupling with rigid entities is one-way (the fluid does not push rigid entities back) and with MPM and FEM
-        entities absent so far. Defaults to False.
-    pressure_solver : str, optional
-        Pressure solver type, either 'WCSPH' (legacy solver only) or 'DFSPH'. Defaults to 'WCSPH' for the legacy
-        solver and 'DFSPH' otherwise.
     lower_bound : tuple, shape (3,), optional
         Lower bound of the simulation domain. Defaults to (-100.0, -100.0, 0.0).
     upper_bound : tuple, shape (3,), optional
@@ -777,7 +762,7 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
     skip_divergence_solver : bool, optional
         Whether to skip the DFSPH divergence solver, leaving incompressibility to the density solver alone. This
         saves time per substep, but the fluid becomes noisier and less stable, and the density solver may need more
-        iterations to compensate. Only applies to the default (non-legacy) solver. Defaults to False.
+        iterations to compensate. Defaults to False.
     warm_start : bool, optional
         Whether DFSPH starts each pressure solve from a fraction of the pressure of the previous substep, set by
         `warm_start_density_mult` and `warm_start_divergence_mult`. This reduces the number of solver iterations for
@@ -786,45 +771,39 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
     warm_start_density_mult : float, optional
         Fraction of the density solve pressure of the previous substep that the next density solve starts from, when
         `warm_start` is enabled. Higher values save iterations on fluid at rest, but carry more of a pressure spike
-        over, which makes impacts bouncier. Values above 1 overshoot and destabilize the fluid. Only used by the
-        default solver. Defaults to 0.5.
+        over, which makes impacts bouncier. Values above 1 overshoot and destabilize the fluid. Defaults to 0.5.
     warm_start_divergence_mult : float, optional
         Fraction of the divergence solve pressure of the previous substep that the next divergence solve starts from,
         when `warm_start` is enabled. Higher values save iterations on fluid at rest, but carry more of a pressure
-        spike over, which makes impacts bouncier. Values above 1 overshoot and destabilize the fluid. Only used by
-        the default solver. Defaults to 0.5.
+        spike over, which makes impacts bouncier. Values above 1 overshoot and destabilize it. Defaults to 0.5.
     boundary_offset : float, optional
         Distance in meters by which the boundary particles sampled on rigid geoms are moved inside the geom, along its
         surface normal. Fluid particles rest about one particle spacing away from the boundary particles. With half
         the particle size, fluid touches the geom surface and fluid sampled flush against a geom starts at rest. A
         smaller offset leaves a visible gap between fluid and geom, and fluid sampled flush against the geom starts
         compressed and gets pushed away. Keep the offset below half the thickness of the thinnest coupled geom, or its
-        two faces cross each other. Only used by the default solver. Defaults to half the particle size.
+        two faces cross each other. Defaults to half the particle size.
     max_neighbors : int, optional
         Maximum number of fluid neighbors, and of boundary neighbors, that the solver keeps for each particle. Memory
         grows with it, while a particle that exceeds it stops the simulation with an error. Fluid at rest has about
         34 / `particle_volume_factor` fluid neighbors, and more under compression, at impacts or with a larger
-        `hash_grid_cell_size`. Only used by the default solver. Defaults to 96.
+        `hash_grid_cell_size`. Defaults to 96.
     fixed_solver_iterations : bool, optional
         Whether every iterative solve runs for its maximum number of iterations instead of stopping once it meets its
         error tolerance. Testing the tolerance makes the host wait for the device at every iteration on most GPUs,
         which a fixed iteration count avoids, so this is faster when the solves use most of their iterations anyway.
         It wastes time when they would converge early, and the tolerances and minimum iteration counts are ignored, so
-        lower the maximum iteration counts to what the scene needs. Only used by the default solver. Defaults to
-        False.
+        lower the maximum iteration counts to what the scene needs. Defaults to False.
     record_solver_stats : bool, optional
         Whether to record statistics of the solver over the last step, available as `scene.sph_solver.solver_stats`:
         the iteration count, the wall time and the final error of each pressure solve, the time spent in the other
         phases of the solver (neighbor search, boundary, density, non-pressure forces, advection), and their total.
         Useful to tune the tolerances and iteration bounds and to find what dominates the runtime, but timing a phase
-        waits for the device to finish it, which slows the simulation down on GPU. Only used by the default solver.
-        Defaults to False.
+        waits for the device to finish it, which slows the simulation down on GPU. Defaults to False.
     """
 
     particle_size: PositiveFloat = 0.02
     particle_volume_factor: PositiveFloat = 0.75
-    use_legacy_solver: StrictBool = False
-    pressure_solver: Literal["WCSPH", "DFSPH"] | None = None
 
     lower_bound: Vec3FType = (-100.0, -100.0, 0.0)
     upper_bound: Vec3FType = (100.0, 100.0, 100.0)
@@ -864,11 +843,6 @@ class SPHOptions(GravityMixin, TimeBasedMixin):
     def model_post_init(self, context: Any) -> None:
         if not np.all(np.array(self.upper_bound) > np.array(self.lower_bound)):
             gs.raise_exception("Invalid pair of upper_bound and lower_bound.")
-
-        if self.pressure_solver is None:
-            self.pressure_solver = "WCSPH" if self.use_legacy_solver else "DFSPH"
-        elif self.pressure_solver == "WCSPH" and not self.use_legacy_solver:
-            gs.raise_exception("Pressure solver 'WCSPH' requires `use_legacy_solver=True`.")
 
         self._support_radius = 2 * self.particle_size
 

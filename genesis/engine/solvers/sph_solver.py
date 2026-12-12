@@ -43,7 +43,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         # options
         self._particle_size = options.particle_size
         self._support_radius = options._support_radius
-        self._pressure_solver = options.pressure_solver
         self._upper_bound = np.array(options.upper_bound)
         self._lower_bound = np.array(options.lower_bound)
 
@@ -355,9 +354,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                     else:
                         self._non_pressure_forces.insert(0, ExplicitViscosity())
             if not any(isinstance(force, SurfaceTension) for force in self._non_pressure_forces):
-                if any(
-                    material.surface_tension is not None and material.surface_tension > 0.0 for material in materials
-                ):
+                if any(material.surface_tension > 0.0 for material in materials):
                     stable_dt = SurfaceTension.compute_stable_dt(self)
                     if self.substep_dt > stable_dt:
                         gs.raise_exception(
@@ -1145,28 +1142,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 res = 6.0 * k * q * (3.0 * q - 2.0) * grad_q
             else:
                 res = -6.0 * k * (1.0 - q) ** 2 * grad_q
-        return res
-
-    @qd.func
-    def cubic_kernel_plane_integral(self, dist):
-        """
-        Integral of the cubic spline smoothing kernel over the plane at distance dist from its center.
-
-        Closed form of 2 * pi * int_{|dist|}^{h} W(r) r dr. Its own integral along the plane normal equals
-        half the kernel normalization: int_{0}^{h} of this quantity over dist is exactly 1/2, which makes
-        forces weighted by it integrate to a per-unit-area magnitude over a covering layer of particles.
-        """
-        res = gs.qd_float(0.0)
-        h = self._support_radius
-        q = qd.abs(dist) / h
-        if q <= 1.0:
-            q2 = q**2
-            q3 = q2 * q
-            if q <= 0.5:
-                res = 0.0875 - (1.2 * q3 * q2 - 1.5 * q2**2 + 0.5 * q2)
-            else:
-                res = 0.1 - (q2 - 2.0 * q3 + 1.5 * q2**2 - 0.4 * q3 * q2)
-            res = res * 16.0 / h
         return res
 
     # ------------------------------------------------------------------------------------

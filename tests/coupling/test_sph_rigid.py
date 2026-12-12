@@ -7,18 +7,8 @@ from genesis.utils.misc import qd_to_numpy
 
 
 @pytest.mark.required
-@pytest.mark.parametrize(
-    "n_envs, use_legacy_solver, pressure_solver",
-    [
-        (0, True, "WCSPH"),
-        (0, True, "DFSPH"),
-        (0, False, "DFSPH"),
-        pytest.param(2, True, "WCSPH", marks=pytest.mark.slow),  # ~150s
-        pytest.param(2, True, "DFSPH", marks=pytest.mark.slow),  # ~300s
-        pytest.param(2, False, "DFSPH", marks=pytest.mark.slow),
-    ],
-)
-def test_rigid_flotation_follows_density_ratio(n_envs, use_legacy_solver, pressure_solver, show_viewer):
+@pytest.mark.parametrize("n_envs", [0, pytest.param(2, marks=pytest.mark.slow)])
+def test_rigid_flotation_follows_density_ratio(n_envs, show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=1e-2,
@@ -27,8 +17,6 @@ def test_rigid_flotation_follows_density_ratio(n_envs, use_legacy_solver, pressu
         ),
         sph_options=gs.options.SPHOptions(
             particle_size=0.02,
-            use_legacy_solver=use_legacy_solver,
-            pressure_solver=pressure_solver,
             lower_bound=(-0.25, -0.25, 0.0),
             upper_bound=(0.25, 0.25, 1.0),
         ),
@@ -112,7 +100,6 @@ def test_coupling_force_wakes_hibernated_link(n_envs, show_viewer):
         ),
         sph_options=gs.options.SPHOptions(
             particle_size=0.02,
-            use_legacy_solver=True,
             lower_bound=(-0.55, -0.25, 0.0),
             upper_bound=(0.55, 0.25, 1.0),
         ),
@@ -277,7 +264,3 @@ def test_boundary_viscosity_slows_sliding_liquid(is_implicit, fixed_solver_itera
     scene_without_stats.add_sph_force(gs.sph.ExplicitViscosity())
     with pytest.raises(gs.GenesisException):
         scene_without_stats.add_sph_force(gs.sph.ImplicitViscosity())
-
-    scene_legacy = gs.Scene(sph_options=gs.options.SPHOptions(use_legacy_solver=True), show_viewer=False)
-    with pytest.raises(gs.GenesisException):
-        scene_legacy.add_sph_force(gs.sph.Micropolar())

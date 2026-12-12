@@ -864,8 +864,6 @@ class Scene(RBC):
         force : gs.sph.NonPressureForce
             The added force.
         """
-        if self.options.sph.use_legacy_solver:
-            gs.raise_exception("Non-pressure forces require the default SPH solver (`use_legacy_solver=False`).")
         self._sim.sph_solver.add_non_pressure_force(force)
         return force
 
