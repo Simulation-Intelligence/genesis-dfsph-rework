@@ -336,7 +336,6 @@ SPHMaterialInfo = qd.types.struct(
     surface_tension=qd.f32,
     cohesion=qd.f32,
     boundary_tension=qd.f32,
-    boundary_friction=qd.f32,
     vorticity=qd.f32,
     angular_viscosity=qd.f32,
     microinertia=qd.f32,

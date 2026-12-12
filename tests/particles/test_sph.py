@@ -131,11 +131,15 @@ def test_cohesion_holds_expanding_drop_together(show_viewer):
 
 
 @pytest.mark.required
-def test_boundary_friction_follows_coulomb_law(show_viewer):
+def test_pinning_holds_drop_on_slope(show_viewer):
     GRAVITY = 9.81
-    DT = 2e-4
-    VEL = 0.3
-    FRICTIONS = (0.0, 0.2, 0.5)
+    TILT = np.deg2rad(30.0)
+    GAMMA = 0.072
+    RHO = 1000.0
+    DT = 4e-4
+    RADIUS = 2e-3
+    PINNINGS = (0.0, 0.01, 0.04)
+    N_STEPS = 100
 
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -143,48 +147,64 @@ def test_boundary_friction_follows_coulomb_law(show_viewer):
             gravity=(0.0, 0.0, -GRAVITY),
         ),
         sph_options=gs.options.SPHOptions(
-            particle_size=1e-3,
-            # The liquid is sampled at its rest density, so that it presses on the plane without settling first.
-            particle_volume_factor=1.0,
-            lower_bound=(-0.03, -0.08, -0.004),
-            upper_bound=(0.06, 0.08, 0.02),
+            particle_size=5e-4,
+            lower_bound=(-0.012, -0.012, -0.004),
+            upper_bound=(0.03, 0.052, 0.012),
+            max_neighbors=160,
         ),
         viewer_options=gs.options.ViewerOptions(
-            camera_pos=(0.015, -0.25, 0.12),
-            camera_lookat=(0.015, 0.0, 0.0),
+            camera_pos=(0.01, -0.08, 0.05),
+            camera_lookat=(0.01, 0.02, 0.0),
             camera_fov=30,
         ),
         show_viewer=show_viewer,
     )
-    scene.add_entity(
-        morph=gs.morphs.Plane(),
-    )
-    liquids = [
+    liquids = []
+    for i, pinning in enumerate(PINNINGS):
         scene.add_entity(
             morph=gs.morphs.Box(
-                pos=(0.0, pos_y, 0.0022),
-                size=(0.03, 0.03, 0.004),
+                pos=(0.008, 0.02 * i, -0.002),
+                size=(0.036, 0.016, 0.004),
+                fixed=True,
             ),
-            material=gs.materials.SPH.Liquid(
-                viscosity=1e-4,
-                boundary_friction=friction,
+            material=gs.materials.Rigid(
+                coup_pinning_tension=pinning,
             ),
         )
-        for pos_y, friction in zip((-0.05, 0.0, 0.05), FRICTIONS)
-    ]
+        liquid = scene.add_entity(
+            morph=gs.morphs.Sphere(
+                pos=(0.0, 0.02 * i, RADIUS + 5e-4),
+                radius=RADIUS,
+            ),
+            # The viscosity damps the oscillations of the drops, which then slide without deforming.
+            material=gs.materials.SPH.Liquid(
+                rest_density=RHO,
+                viscosity=1e-4,
+                surface_tension=GAMMA,
+            ),
+        )
+        liquids.append(liquid)
     scene.build()
 
-    # Thin slabs sliding on the plane: they spread too slowly for their weight to leave the plane.
+    # The drops first spread on level boxes, then the gravity tilts by the angle of a slope.
+    for _ in range(100):
+        scene.step()
+    widths = []
     for liquid in liquids:
-        liquid.set_velocity((VEL, 0.0, 0.0))
-    for _ in range(25):
+        pos = tensor_to_array(liquid.get_particles_pos())
+        widths.append(np.ptp(pos[:, 1]))
+    scene.sim.set_gravity((GRAVITY * np.sin(TILT), 0.0, -GRAVITY * np.cos(TILT)))
+    for _ in range(N_STEPS):
         scene.step()
-    vels_start = [tensor_to_array(liquid.get_particles_vel())[:, 0].mean() for liquid in liquids]
-    n_steps = 50
-    for _ in range(n_steps):
-        scene.step()
+    vels = [tensor_to_array(liquid.get_particles_vel())[:, 0].mean() for liquid in liquids]
 
-    # A sliding liquid slows down as a sliding block: friction is its coefficient times the weight.
-    for liquid, friction, vel_start in zip(liquids, FRICTIONS, vels_start):
-        vel = tensor_to_array(liquid.get_particles_vel())[:, 0].mean()
-        assert_allclose((vel - vel_start) / (n_steps * DT), -friction * GRAVITY, atol=0.05, rtol=0.1)
+    # Nothing holds the first drop on its slope.
+    acc_slope = GRAVITY * np.sin(TILT)
+    assert_allclose(vels[0], acc_slope * N_STEPS * DT, rtol=0.05)
+    # The edge of the second drop gives way, held back by the pinning tension over its front and over its back.
+    mass = liquids[1].n_particles * RHO * scene.sph_solver.particle_volume
+    pinning_force = mass * (acc_slope - vels[1] / (N_STEPS * DT))
+    assert_allclose(pinning_force, 2.0 * PINNINGS[1] * widths[1], rtol=0.4)
+    # The same bound exceeds the weight of the third drop along its slope, which stays where it is.
+    assert 2.0 * PINNINGS[2] * widths[2] > mass * acc_slope
+    assert abs(vels[2]) < 0.02 * vels[0]

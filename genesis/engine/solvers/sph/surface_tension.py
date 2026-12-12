@@ -21,6 +21,11 @@ class SurfaceTension(NonPressureForce):
     drop on a geom takes the contact angle that these energies set. The solver adds this force on its own when a
     material has a positive surface tension.
 
+    A geom also holds back the edge of the liquid lying on it, with up to `coup_pinning_tension` of its rigid material
+    per unit length. The edge only moves once the pull of the interfaces on it exceeds this force, which amounts to the
+    contact angle leaving the range between a receding and an advancing angle (the contact angle hysteresis model of
+    Dupont and Legendre 2010).
+
     The force is integrated explicitly, so it is only stable below a timestep that shrinks with the particle size
     (see `compute_stable_dt`).
     """
@@ -68,6 +73,7 @@ class SurfaceTension(NonPressureForce):
     def build(self, solver):
         super().build(solver)
 
+        self._has_pinning = False
         self._support_radius = self.SUPPORT_RADIUS_RATIO * solver.support_radius
         self._n_cells = math.ceil(self._support_radius / solver.hash_grid_cell_size)
 
@@ -111,14 +117,29 @@ class SurfaceTension(NonPressureForce):
             rigid_solver = solver.sim.rigid_solver
             links_vapor_tension = np.zeros(rigid_solver.n_links, dtype=gs.np_float)
             links_liquid_tension = np.zeros(rigid_solver.n_links, dtype=gs.np_float)
+            links_pinning_tension = np.zeros(rigid_solver.n_links, dtype=gs.np_float)
             for entity in rigid_solver.entities:
                 for link in entity.links:
                     links_vapor_tension[link.idx] = entity.material.coup_vapor_tension
                     links_liquid_tension[link.idx] = entity.material.coup_liquid_tension
+                    links_pinning_tension[link.idx] = entity.material.coup_pinning_tension
             self.links_vapor_tension = qd.field(gs.qd_float, shape=(rigid_solver.n_links,))
             self.links_liquid_tension = qd.field(gs.qd_float, shape=(rigid_solver.n_links,))
             self.links_vapor_tension.from_numpy(links_vapor_tension)
             self.links_liquid_tension.from_numpy(links_liquid_tension)
+
+            self._has_pinning = (links_pinning_tension > 0.0).any()
+            if self._has_pinning:
+                self.links_pinning_tension = qd.field(gs.qd_float, shape=(rigid_solver.n_links,))
+                self.links_pinning_tension.from_numpy(links_pinning_tension)
+                # Largest accelerations with which the boundary holds back every fluid particle, along and across the
+                # surface of the geom (see _task_compute_boundary_acc), with the velocity and the filled fraction of
+                # the neighborhood of the boundary around the particle.
+                shape = (solver.n_particles, solver._B)
+                self.pinning_tangent_acc = qd.Vector.field(3, gs.qd_float, shape=shape)
+                self.pinning_normal_acc = qd.Vector.field(3, gs.qd_float, shape=shape)
+                self.boundary_vel = qd.Vector.field(3, gs.qd_float, shape=shape)
+                self.boundary_fraction = qd.field(gs.qd_float, shape=shape)
 
     @qd.func
     def _task_compute_fluid_fraction(self, i, j, ret: qd.template(), i_b):
@@ -231,15 +252,28 @@ class SurfaceTension(NonPressureForce):
             self.links_vapor_tension[i_l] * self.boundary_vapor_weight[j, i_b]
             - self.links_liquid_tension[i_l] * self.boundary_liquid_weight[j, i_b]
         )
-        acc = (
-            self._rest_area
-            / self._solver.materials[i_m].mass
-            * energy_rate
-            * self._solver.func_cubic_kernel_derivative(x_ib, self._support_radius)
-        )
-        ret += acc
+        grad = self._solver.func_cubic_kernel_derivative(x_ib, self._support_radius)
+        acc = self._rest_area / self._solver.materials[i_m].mass * energy_rate * grad
+        ret.acc += acc
         if qd.static(self._solver.has_movable_boundary):
             self._solver._func_add_boundary_force(i, j, i_b, acc)
+        if qd.static(self._has_pinning):
+            # The pinning is bounded by the pull of an energy of the dry surface equal to the pinning tension, which
+            # adds up to that tension per unit length of the edge of the liquid and points where the particle covers
+            # the most dry surface.
+            V_b = self._solver.boundary_particles_reordered[j, i_b].volume
+            weight = V_b * self._solver.func_cubic_kernel(x_ib.norm(), self._support_radius)
+            ret.pinning_acc += (
+                self._rest_area
+                / self._solver.materials[i_m].mass
+                * self._solver.materials[i_m].rest_volume
+                * self.links_pinning_tension[i_l]
+                * self.boundary_vapor_weight[j, i_b]
+                * grad
+            )
+            ret.grad += V_b * grad
+            ret.weight += weight
+            ret.vel += weight * self._solver.boundary_particles_reordered[j, i_b].vel
 
     @qd.kernel
     def _kernel_compute_acc(self):
@@ -262,24 +296,95 @@ class SurfaceTension(NonPressureForce):
                         n_cells=self._n_cells,
                     )
                     if qd.static(self._solver.has_boundary):
+                        ret = qd.Struct(
+                            acc=qd.Vector.zero(gs.qd_float, 3),
+                            pinning_acc=qd.Vector.zero(gs.qd_float, 3),
+                            grad=qd.Vector.zero(gs.qd_float, 3),
+                            weight=gs.qd_float(0.0),
+                            vel=qd.Vector.zero(gs.qd_float, 3),
+                        )
                         self._solver.sh_boundary.for_all_neighbors_of_pos_in_cells(
                             i_p,
                             self._solver.particles_reordered[i_p, i_b].pos,
                             -1,
                             self._solver.boundary_particles_reordered.pos,
                             self._support_radius,
-                            acc,
+                            ret,
                             self._task_compute_boundary_acc,
                             i_b,
                             n_cells=self._n_cells,
                         )
+                        acc += ret.acc
+                        if qd.static(self._has_pinning):
+                            # A particle advances the edge by sliding along the geom or by landing ahead of it. The
+                            # pull is split to bound each motion on its own: the pull of a particle at the edge mostly
+                            # points into the geom, which would leave its sliding free.
+                            self.pinning_tangent_acc[i_p, i_b] = qd.Vector.zero(gs.qd_float, 3)
+                            self.pinning_normal_acc[i_p, i_b] = qd.Vector.zero(gs.qd_float, 3)
+                            grad_norm = ret.grad.norm()
+                            if grad_norm > gs.EPS and ret.weight > gs.EPS:
+                                normal = ret.grad / grad_norm
+                                normal_acc = ret.pinning_acc.dot(normal) * normal
+                                self.pinning_normal_acc[i_p, i_b] = normal_acc
+                                self.pinning_tangent_acc[i_p, i_b] = ret.pinning_acc - normal_acc
+                                self.boundary_vel[i_p, i_b] = ret.vel / ret.weight
+                                self.boundary_fraction[i_p, i_b] = ret.weight
                     self._solver.particles_reordered[i_p, i_b].acc += acc
+
+    @qd.func
+    def _task_apply_pinning_reaction(self, i, j, ret: qd.template(), i_b):
+        x_ib = self._solver.particles_reordered[i, i_b].pos - self._solver.boundary_particles_reordered[j, i_b].pos
+        weight = self._solver.boundary_particles_reordered[j, i_b].volume * self._solver.func_cubic_kernel(
+            x_ib.norm(), self._support_radius
+        )
+        self._solver._func_add_boundary_force(i, j, i_b, weight * ret)
+
+    @qd.kernel
+    def _kernel_apply_pinning(self):
+        """
+        Hold back the fluid particles at the edge of the liquid lying on a geom.
+
+        The pinning opposes the velocity of a particle relative to the geom, along each direction in which the particle
+        moves the edge. It is bounded by the pinning acceleration of the particle and by what brings that velocity to
+        zero within the substep, so that the edge stays still until the other forces exceed the bound.
+        """
+        for i_p, i_b in qd.ndrange(self.pinning_tangent_acc.shape[0], self.pinning_tangent_acc.shape[1]):
+            if self._solver.particles_reordered[i_p, i_b].active:
+                if not self._solver.particles_reordered[i_p, i_b].kinematic:
+                    vel_rel = self._solver.particles_reordered[i_p, i_b].vel - self.boundary_vel[i_p, i_b]
+                    acc = qd.Vector.zero(gs.qd_float, 3)
+                    for pinning_acc in qd.static((self.pinning_tangent_acc, self.pinning_normal_acc)):
+                        acc_max = pinning_acc[i_p, i_b].norm()
+                        if acc_max > gs.EPS:
+                            direction = pinning_acc[i_p, i_b] / acc_max
+                            acc_stop = -vel_rel.dot(direction) / self._solver.substep_dt
+                            acc += qd.math.clamp(acc_stop, -acc_max, acc_max) * direction
+                    self._solver.particles_reordered[i_p, i_b].vel += self._solver.substep_dt * acc
+                    if qd.static(self._solver.has_movable_boundary):
+                        if acc.norm_sqr() > 0.0:
+                            # Every boundary neighbor takes its share of the reaction.
+                            acc_share = acc / self.boundary_fraction[i_p, i_b]
+                            self._solver.sh_boundary.for_all_neighbors_of_pos_in_cells(
+                                i_p,
+                                self._solver.particles_reordered[i_p, i_b].pos,
+                                -1,
+                                self._solver.boundary_particles_reordered.pos,
+                                self._support_radius,
+                                acc_share,
+                                self._task_apply_pinning_reaction,
+                                i_b,
+                                n_cells=self._n_cells,
+                            )
 
     def prepare(self):
         self._kernel_compute_interfaces()
 
     def solve(self):
         self._kernel_compute_acc()
+
+    def correct(self):
+        if self._has_pinning:
+            self._kernel_apply_pinning()
 
     @property
     def support_radius(self):

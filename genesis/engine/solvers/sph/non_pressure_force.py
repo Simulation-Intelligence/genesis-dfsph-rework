@@ -101,6 +101,15 @@ class NonPressureForce(RBC):
         """
         pass
 
+    def correct(self):
+        """
+        Correct the velocities of the fluid particles once the pressure solves of the substep are done.
+
+        A force bounded by what brings a velocity to zero applies it here, to `solver.particles_reordered.vel`, since
+        the pressure solves would otherwise set the particles it holds back in motion again.
+        """
+        pass
+
     @property
     def stats(self):
         """

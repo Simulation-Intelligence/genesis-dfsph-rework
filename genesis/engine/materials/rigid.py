@@ -60,6 +60,14 @@ class Rigid(Kinematic["RigidEntity"]):
         Energy per unit area of the surface of the geoms covered by an SPH liquid (N/m). Higher values make liquids
         bead up, up to drops that barely touch the surface once the cosine of the contact angle (see
         `coup_vapor_tension`) falls below -1. With both at zero, the contact angle is 90 degrees. Default is 0.0.
+    coup_pinning_tension : float, optional
+        Largest force per unit length with which the geoms hold back the edge of an SPH liquid with a surface tension
+        (N/m). The edge of a liquid of surface tension g stays where it is while its contact angle lies between a
+        receding and an advancing angle, whose cosines are the one of the contact angle (see `coup_vapor_tension`) plus
+        and minus `coup_pinning_tension / g`. Higher values let drops cling to slopes and puddles keep the footprint
+        they were left with, where zero lets every drop slide and spread to its contact angle. Once one of these
+        cosines leaves the range from -1 to 1, the liquid beads up as it advances or leaves a film behind as it
+        recedes. Default is 0.0.
     sdf_cell_size : float, optional
         Cell size in SDF grid in meters. Defines grid resolution. Default is 0.005.
     sdf_min_res : int, optional
@@ -109,6 +117,7 @@ class Rigid(Kinematic["RigidEntity"]):
     coup_restitution: Annotated[ValidFloat, Field(ge=0.0, le=1.0)] = 0.0
     coup_vapor_tension: NonNegativeFloat = 0.0
     coup_liquid_tension: NonNegativeFloat = 0.0
+    coup_pinning_tension: NonNegativeFloat = 0.0
     sdf_cell_size: PositiveFloat = 0.005
     sdf_min_res: Annotated[StrictInt, Field(ge=16)] = 32
     sdf_max_res: Annotated[StrictInt, Field(ge=16)] = 128

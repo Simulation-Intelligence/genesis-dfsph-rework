@@ -84,7 +84,6 @@ class SPHEntity(ParticleEntity):
                 surface_tension=self._material.surface_tension,
                 cohesion=self._material.cohesion,
                 boundary_tension=self._material.boundary_tension,
-                boundary_friction=self._material.boundary_friction,
                 vorticity=self._material.vorticity,
                 angular_viscosity=self._material.angular_viscosity,
                 microinertia=self._material.microinertia,

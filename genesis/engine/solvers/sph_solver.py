@@ -82,7 +82,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         # Whether some non-pressure force acts between fluid and boundary particles.
         self._has_non_pressure_boundary_pair = False
         # Whether some material rubs against the boundary particles.
-        self._has_boundary_friction = False
 
         # spatial hasher
         self.sh = gu.SpatialHasher(
@@ -143,7 +142,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             surface_tension=gs.qd_float,
             cohesion=gs.qd_float,
             boundary_tension=gs.qd_float,
-            boundary_friction=gs.qd_float,
             vorticity=gs.qd_float,
             angular_viscosity=gs.qd_float,
             inverse_microinertia=gs.qd_float,  # 1 / microinertia
@@ -370,9 +368,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 force.build(self)
             self._has_non_pressure_boundary_pair = self._has_boundary and any(
                 force.has_boundary_pair for force in self._non_pressure_forces
-            )
-            self._has_boundary_friction = self._has_boundary and any(
-                material.boundary_friction > 0.0 for material in materials
             )
 
             self.init_particle_fields()
@@ -737,67 +732,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         V_b = self.boundary_particles_reordered[j, i_b].volume
         x_ib = self.particles_reordered[i, i_b].pos - self.boundary_particles_reordered[j, i_b].pos
         ret += V_b * self.particles_reordered[i, i_b].pressure_acc.dot(self.cubic_kernel_derivative(x_ib))
-
-    @qd.func
-    def _task_compute_boundary_contact(self, i, j, ret: qd.template(), i_b):
-        V_b = self.boundary_particles_reordered[j, i_b].volume
-        x_ib = self.particles_reordered[i, i_b].pos - self.boundary_particles_reordered[j, i_b].pos
-        weight = V_b * self.cubic_kernel(x_ib.norm())
-        ret.grad += V_b * self.cubic_kernel_derivative(x_ib)
-        ret.weight += weight
-        ret.vel += weight * self.boundary_particles_reordered[j, i_b].vel
-
-    @qd.func
-    def _task_apply_boundary_friction(self, i, j, ret: qd.template(), i_b):
-        V_b = self.boundary_particles_reordered[j, i_b].volume
-        x_ib = self.particles_reordered[i, i_b].pos - self.boundary_particles_reordered[j, i_b].pos
-        self._func_add_boundary_force(i, j, i_b, V_b * self.cubic_kernel(x_ib.norm()) * ret)
-
-    @qd.kernel
-    def _kernel_apply_boundary_friction(self):
-        """
-        Apply the Coulomb friction of the rigid geoms to the velocities of the fluid particles pressed against them.
-
-        The normal force on a particle is the part of its pressure force that comes from the boundary, at the pressure
-        that the solves of the substep converged to. Friction opposes the velocity of the particle relative to the
-        boundary, along the boundary, and it is bounded by the friction coefficient times the normal force and by
-        what brings that velocity to zero within the substep. It runs after the pressure solves, which it leaves
-        untouched: the pressure of a substep ignores the friction of that substep.
-        """
-        for i_p, i_b in qd.ndrange(self._n_particles, self._B):
-            if self.particles_reordered[i_p, i_b].active:
-                i_m = self.particles_reordered[i_p, i_b].material
-                friction = self.materials[i_m].boundary_friction
-                if friction > 0.0 and not self.particles_reordered[i_p, i_b].kinematic:
-                    ret = qd.Struct(
-                        grad=qd.Vector.zero(gs.qd_float, 3),
-                        weight=gs.qd_float(0.0),
-                        vel=qd.Vector.zero(gs.qd_float, 3),
-                    )
-                    self.func_for_all_boundary_neighbors(i_p, ret, self._task_compute_boundary_contact, i_b)
-
-                    # Both solves push the particle off the boundary with the same pressure force, see
-                    # _task_compute_boundary_pressure_acc.
-                    p_rho2 = self.particles_reordered[i_p, i_b].pressure_density2_norm_p
-                    if qd.static(not self._df_skip_div):
-                        p_rho2 += self.particles_reordered[i_p, i_b].pressure_density2_norm_d
-                    acc_normal = -p_rho2 * ret.grad
-                    acc_normal_norm = acc_normal.norm()
-                    if acc_normal_norm > gs.EPS and ret.weight > gs.EPS:
-                        normal = acc_normal / acc_normal_norm
-                        vel_rel = self.particles_reordered[i_p, i_b].vel - ret.vel / ret.weight
-                        vel_tan = vel_rel - vel_rel.dot(normal) * normal
-                        vel_tan_norm = vel_tan.norm()
-                        if vel_tan_norm > gs.EPS:
-                            acc_norm = qd.min(friction * acc_normal_norm, vel_tan_norm / self._substep_dt)
-                            acc = -acc_norm / vel_tan_norm * vel_tan
-                            self.particles_reordered[i_p, i_b].vel += self._substep_dt * acc
-                            if qd.static(self._has_movable_boundary):
-                                # Every boundary neighbor takes its share of the reaction.
-                                acc_share = acc / ret.weight
-                                self.func_for_all_boundary_neighbors(
-                                    i_p, acc_share, self._task_apply_boundary_friction, i_b
-                                )
 
     # ------------------------------------------------------------------------------------
     # ------------------------------------- DFSPH ----------------------------------------
@@ -1210,11 +1144,13 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             if self._record_solver_stats:
                 self._solver_stats.time_non_pressure += self._lap_stats_time()
             self._pressure_solve(is_divergence=False)
-            if self._has_boundary_friction:
-                self._kernel_apply_boundary_friction()
+            for force in self._non_pressure_forces:
+                force.correct()
+            if self._record_solver_stats:
+                self._solver_stats.time_non_pressure += self._lap_stats_time()
             if self._has_movable_boundary:
                 self._kernel_apply_boundary_forces(self.sim.rigid_solver.dyn_state.links)
-            if self._record_solver_stats and (self._has_boundary_friction or self._has_movable_boundary):
+            if self._record_solver_stats and self._has_movable_boundary:
                 self._solver_stats.time_boundary += self._lap_stats_time()
 
     def substep_pre_coupling_grad(self, f):
@@ -1341,7 +1277,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self.materials[material_idx].surface_tension = material.surface_tension
         self.materials[material_idx].cohesion = material.cohesion
         self.materials[material_idx].boundary_tension = material.boundary_tension
-        self.materials[material_idx].boundary_friction = material.boundary_friction
         self.materials[material_idx].vorticity = material.vorticity
         self.materials[material_idx].angular_viscosity = material.angular_viscosity
         self.materials[material_idx].inverse_microinertia = 1.0 / material.microinertia

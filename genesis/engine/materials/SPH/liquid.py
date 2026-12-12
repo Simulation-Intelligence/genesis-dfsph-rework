@@ -47,11 +47,6 @@ class Liquid(Base):
         Energy per unit area of the interface between the liquid and any rigid geom (N/m), which only applies to a
         liquid with a surface tension. It adds to `coup_liquid_tension` of the rigid material: higher values make the
         liquid bead up on every geom, zero leaves wetting to the rigid materials alone. Default is 0.0.
-    boundary_friction : float, optional
-        Friction coefficient between the liquid and the rigid geoms it presses on. It lets liquid rest on a slope and
-        drops cling to a wall until their weight exceeds the friction, where `boundary_viscosity` only slows them down.
-        The liquid presses on a geom under its weight or under the pull of its surface tension, so a drop hanging on a
-        vertical wall needs both. Zero disables it. Default is 0.0.
     vorticity : float, optional
         Coupling strength between the flow and the micro-rotation of the particles, which only applies when the scene
         models micro-rotation (`scene.add_sph_force(gs.sph.Micropolar())`). Higher values inject more small-scale
@@ -76,7 +71,6 @@ class Liquid(Base):
     surface_tension: NonNegativeFloat = 0.0
     cohesion: NonNegativeFloat = 0.0
     boundary_tension: NonNegativeFloat = 0.0
-    boundary_friction: NonNegativeFloat = 0.0
     vorticity: NonNegativeFloat = 0.01
     angular_viscosity: NonNegativeFloat = 0.1
     microinertia: PositiveFloat = 2.0
