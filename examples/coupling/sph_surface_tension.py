@@ -4,10 +4,12 @@ import os
 
 import genesis as gs
 
-# Honey at 18 C on paper: surface tension against the air (N/m) and contact angle on the surface (degrees).
-SURFACE_TENSION = 0.4
-CONTACT_ANGLE = 70.0
+# Honey parameters (surface tension, density, viscosity) were made to match the r2s experiment.
+SURFACE_TENSION = 0.07
+# This depends on what material it's in contact with. This is about what it looked like for paper in my tests.
+CONTACT_ANGLE = 120.0
 
+boundary_tension = SURFACE_TENSION * math.cos(math.radians(CONTACT_ANGLE))
 
 def main():
     parser = argparse.ArgumentParser()
@@ -19,6 +21,8 @@ def main():
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=4e-4,
+            # Using substeps=1 results in boundary creep as the viscosity goes before the pressure solve.
+            # Putting viscosity after pressure solve can result in explosions though, so it's probably best to just substep it.
             substeps=10,
         ),
         sph_options=gs.options.SPHOptions(
@@ -34,11 +38,11 @@ def main():
         show_viewer=args.vis,
     )
 
-    # The energy of the dry surface over the surface tension of the liquid is the cosine of the contact angle.
     scene.add_entity(
         morph=gs.morphs.Plane(),
         material=gs.materials.Rigid(
-            # coup_vapor_tension=SURFACE_TENSION * math.cos(math.radians(CONTACT_ANGLE)),
+            coup_vapor_tension=max(boundary_tension, 0.0),
+            coup_liquid_tension=max(-boundary_tension, 0.0),
         ),
     )
     scene.add_entity(
@@ -48,8 +52,8 @@ def main():
         ),
         material=gs.materials.SPH.Liquid(
             rest_density=1420.0,
-            viscosity=0.001,
-            boundary_viscosity=0.001,
+            viscosity=0.014,
+            boundary_viscosity=0.014,
             surface_tension=SURFACE_TENSION,
         ),
         surface=gs.surfaces.Default(

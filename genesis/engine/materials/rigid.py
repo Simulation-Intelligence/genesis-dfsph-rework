@@ -115,7 +115,7 @@ class Rigid(Kinematic["RigidEntity"]):
     coup_friction: NonNegativeFloat = 0.1
     coup_softness: NonNegativeFloat = 0.002
     coup_restitution: Annotated[ValidFloat, Field(ge=0.0, le=1.0)] = 0.0
-    coup_vapor_tension: NonNegativeFloat = 0.0
+    coup_vapor_tension: ValidFloat = 0.0
     coup_liquid_tension: NonNegativeFloat = 0.0
     coup_pinning_tension: NonNegativeFloat = 0.0
     sdf_cell_size: PositiveFloat = 0.005
