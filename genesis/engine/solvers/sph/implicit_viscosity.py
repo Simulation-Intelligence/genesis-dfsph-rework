@@ -59,6 +59,11 @@ class ImplicitViscosity(Viscosity):
         # Diagonal block of A for each particle, and its inverse, which is the block Jacobi preconditioner.
         self.diag = qd.field(gs.qd_mat3, shape=shape)
         self.diag_inv = qd.field(gs.qd_mat3, shape=shape)
+        # Terms of the dot products of the CG iterations for each particle, summed by SPHSolver.func_sum_per_env.
+        self.particles_rz = qd.field(gs.qd_float, shape=shape)
+        self.particles_pAp = qd.field(gs.qd_float, shape=shape)
+        self.particles_r_norm2 = qd.field(gs.qd_float, shape=shape)
+        self.particles_rhs_norm2 = qd.field(gs.qd_float, shape=shape)
         # Per-environment reductions of the CG iterations.
         self.envs_rz = qd.field(gs.qd_float, shape=(solver._B,))
         self.envs_rz_next = qd.field(gs.qd_float, shape=(solver._B,))
@@ -113,11 +118,6 @@ class ImplicitViscosity(Viscosity):
         """
         Assemble the system and the initial state of the CG iterations.
         """
-        for i_b in range(self.envs_rz.shape[0]):
-            self.envs_rz[i_b] = 0.0
-            self.envs_r_norm2[i_b] = 0.0
-            self.envs_rhs_norm2[i_b] = 0.0
-
         for i_p, i_b in qd.ndrange(self.cg_x.shape[0], self.cg_x.shape[1]):
             if self._solver.particles_reordered[i_p, i_b].active:
                 ret = qd.Struct(L_ii=qd.Matrix.zero(gs.qd_float, 3, 3), acc_rhs=qd.Vector.zero(gs.qd_float, 3))
@@ -160,24 +160,26 @@ class ImplicitViscosity(Viscosity):
                 z = self.diag_inv[i_p, i_b] @ r / mass
                 self.cg_r[i_p, i_b] = r
                 self.cg_p[i_p, i_b] = z
-                self.envs_rz[i_b] += r.dot(z)
-                self.envs_r_norm2[i_b] += r.norm_sqr()
-                self.envs_rhs_norm2[i_b] += rhs.norm_sqr()
+                self.particles_rz[i_p, i_b] = r.dot(z)
+                self.particles_r_norm2[i_p, i_b] = r.norm_sqr()
+                self.particles_rhs_norm2[i_p, i_b] = rhs.norm_sqr()
+
+        self._solver.func_sum_per_env(
+            (self.particles_rz, self.particles_r_norm2, self.particles_rhs_norm2),
+            (self.envs_rz, self.envs_r_norm2, self.envs_rhs_norm2),
+        )
 
     @qd.func
     def _func_solve_iteration(self):
         """
         Run one CG iteration in every environment, leaving the squared norm of its residual in `envs_r_norm2`.
         """
-        for i_b in range(self.envs_rz.shape[0]):
-            self.envs_pAp[i_b] = 0.0
-            self.envs_rz_next[i_b] = 0.0
-            self.envs_r_norm2[i_b] = 0.0
-
         for i_p, i_b in qd.ndrange(self.cg_x.shape[0], self.cg_x.shape[1]):
             if self._solver.particles_reordered[i_p, i_b].active:
                 self._func_compute_Ap(i_p, i_b)
-                self.envs_pAp[i_b] += self.cg_p[i_p, i_b].dot(self.cg_Ap[i_p, i_b])
+                self.particles_pAp[i_p, i_b] = self.cg_p[i_p, i_b].dot(self.cg_Ap[i_p, i_b])
+
+        self._solver.func_sum_per_env((self.particles_pAp,), (self.envs_pAp,))
 
         for i_p, i_b in qd.ndrange(self.cg_x.shape[0], self.cg_x.shape[1]):
             if self._solver.particles_reordered[i_p, i_b].active:
@@ -192,8 +194,12 @@ class ImplicitViscosity(Viscosity):
                 self.cg_r[i_p, i_b] = r
                 # The image of the search direction is consumed, so it holds the preconditioned residual from here on.
                 self.cg_Ap[i_p, i_b] = z
-                self.envs_rz_next[i_b] += r.dot(z)
-                self.envs_r_norm2[i_b] += r.norm_sqr()
+                self.particles_rz[i_p, i_b] = r.dot(z)
+                self.particles_r_norm2[i_p, i_b] = r.norm_sqr()
+
+        self._solver.func_sum_per_env(
+            (self.particles_rz, self.particles_r_norm2), (self.envs_rz_next, self.envs_r_norm2)
+        )
 
         for i_p, i_b in qd.ndrange(self.cg_x.shape[0], self.cg_x.shape[1]):
             if self._solver.particles_reordered[i_p, i_b].active:

@@ -29,6 +29,9 @@ from .sph import (
     Viscosity,
 )
 
+# Number of fluid particles that one thread sums in SPHSolver.func_sum_per_env.
+SUM_CHUNK_SIZE = 32
+
 
 @qd.data_oriented
 class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
@@ -180,6 +183,8 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         if self._has_boundary:
             self.boundary_neighbors = qd.field(gs.qd_int, shape=(self._n_particles, self._max_neighbors, self._B))
             self.boundary_neighbors_count = qd.field(gs.qd_int, shape=(self._n_particles, self._B))
+        # Error of every fluid particle in the solve in progress, and its sum over each environment.
+        self.particles_solver_error = qd.field(gs.qd_float, shape=(self._n_particles, self._B))
         self.envs_solver_error = qd.field(gs.qd_float, shape=(self._B,))
         # Loop condition and iteration count of the solve in progress, which stay on the device. They are ndarrays
         # because qd.graph.do_while requires the same physical ndarray on every call.
@@ -516,6 +521,32 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         for i_n in range(self.boundary_neighbors_count[i_p, i_b]):
             j_bp = self.boundary_neighbors[i_p, i_n, i_b]
             task(i_p, j_bp, ret, i_b)
+
+    @qd.func
+    def func_sum_per_env(self, particles_values: qd.template(), envs_sums: qd.template()):
+        """
+        Sum per-particle values over the active fluid particles of every environment.
+
+        `particles_values` is a tuple of scalar fields indexed like `particles_reordered`, and `envs_sums` the tuple of
+        per-environment fields that receive the sum of each one.
+        """
+        for i_b in range(self._B):
+            for i_v in qd.static(range(len(particles_values))):
+                envs_sums[i_v][i_b] = 0.0
+
+        # An atomic add per particle on the single address of its environment makes the threads of the device wait
+        # for each other, which costs far more than the pass computing the values. Every thread sums a chunk of
+        # particles on its own instead, which leaves one atomic add per chunk.
+        for i_chunk, i_b in qd.ndrange((self._n_particles + SUM_CHUNK_SIZE - 1) // SUM_CHUNK_SIZE, self._B):
+            chunk_sums = qd.Vector.zero(gs.qd_float, len(particles_values))
+            for i_p_ in range(SUM_CHUNK_SIZE):
+                i_p = i_chunk * SUM_CHUNK_SIZE + i_p_
+                if i_p < self._n_particles:
+                    if self.particles_reordered[i_p, i_b].active:
+                        for i_v in qd.static(range(len(particles_values))):
+                            chunk_sums[i_v] += particles_values[i_v][i_p, i_b]
+            for i_v in qd.static(range(len(particles_values))):
+                envs_sums[i_v][i_b] += chunk_sums[i_v]
 
     @qd.kernel
     def _kernel_copy_from_reordered(self, f: qd.i32):
@@ -884,9 +915,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         if qd.static(not is_divergence):
             dt_pow = self._substep_dt * self._substep_dt
 
-        for i_b in range(self._B):
-            self.envs_solver_error[i_b] = 0.0
-
         for i_p, i_b in qd.ndrange(self._n_particles, self._B):
             if self.particles_reordered[i_p, i_b].active:
                 self._func_compute_pressure_acc(i_p, i_b, is_divergence, apply_boundary_force=False)
@@ -919,7 +947,9 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
                 else:
                     self.particles_reordered[i_p, i_b].pressure_density2_norm_p = p_rho2
 
-                self.envs_solver_error[i_b] += error
+                self.particles_solver_error[i_p, i_b] = error
+
+        self.func_sum_per_env((self.particles_solver_error,), (self.envs_solver_error,))
 
     @qd.func
     def _func_apply_pressure_acc(self, is_divergence: qd.template()):
