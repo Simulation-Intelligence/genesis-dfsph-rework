@@ -136,9 +136,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             rest_density=gs.qd_float,  # mass / rest_volume
             viscosity=gs.qd_float,
             boundary_viscosity=gs.qd_float,
-            yield_stress=gs.qd_float,
-            flow_index=gs.qd_float,
-            viscosity_max=gs.qd_float,
             surface_tension=gs.qd_float,
             cohesion=gs.qd_float,
             boundary_tension=gs.qd_float,
@@ -340,7 +337,7 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
             # added whenever a material asks for them. They come first, in a fixed order.
             materials = [entity.material for entity in self.entities]
             if not any(isinstance(force, Viscosity) for force in self._non_pressure_forces):
-                if any(material.viscosity_bound > 0.0 or material.boundary_viscosity > 0.0 for material in materials):
+                if any(material.viscosity > 0.0 or material.boundary_viscosity > 0.0 for material in materials):
                     # The explicit integration is the cheapest one, and it blows up above its stable timestep.
                     stable_dt = ExplicitViscosity.compute_stable_dt(self)
                     if self.substep_dt > stable_dt:
@@ -1271,9 +1268,6 @@ class SPHSolver(GravityMixin, TimeBasedMixin, Solver):
         self.materials[material_idx].rest_density = material.rest_density
         self.materials[material_idx].viscosity = material.viscosity
         self.materials[material_idx].boundary_viscosity = material.boundary_viscosity
-        self.materials[material_idx].yield_stress = material.yield_stress
-        self.materials[material_idx].flow_index = material.flow_index
-        self.materials[material_idx].viscosity_max = material.viscosity_max
         self.materials[material_idx].surface_tension = material.surface_tension
         self.materials[material_idx].cohesion = material.cohesion
         self.materials[material_idx].boundary_tension = material.boundary_tension

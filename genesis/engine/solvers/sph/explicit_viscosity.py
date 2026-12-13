@@ -31,7 +31,7 @@ class ExplicitViscosity(Viscosity):
             The stable timestep in seconds, infinite when no material is viscous.
         """
         viscosity_max = max(
-            max(entity.material.viscosity_bound, entity.material.boundary_viscosity) for entity in solver.entities
+            max(entity.material.viscosity, entity.material.boundary_viscosity) for entity in solver.entities
         )
         return 0.01 * solver.support_radius**2 / viscosity_max if viscosity_max > 0.0 else float("inf")
 

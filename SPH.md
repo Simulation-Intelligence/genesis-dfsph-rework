@@ -11,3 +11,5 @@
     - For water, parameters are `rest_density = 1000.0`, `viscosity = 1e-6`, `surface_tension = 0.072`. In the pouring scene, the surface tension can be skipped and still get accurate results.
     - `sph_surface_tension.py` has somewhat-accurate values for honey: `rest_density = 1420.0`, `viscosity = 0.014`, `surface_tension = 0.07`
         - Probably worth checking a pouring scene for honey as well.
+
+For any other questions, contact me at `entropylost@proton.me`.
